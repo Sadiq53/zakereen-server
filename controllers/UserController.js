@@ -61,7 +61,8 @@ exports.getGroupUserCount = asyncHandler(async (req, res) => {
 // DELETE /remove/:id
 exports.deleteUser = asyncHandler(async (req, res) => {
     const { id } = req.params;
-    const { admin } = req.body;
+    // Express 5: req.body is undefined when no JSON body is sent (DELETE often has none)
+    const admin = req.body?.admin;
     const result = await userService.deleteUser(id, admin, req.user);
     res.status(200).json(result);
 });
@@ -69,8 +70,8 @@ exports.deleteUser = asyncHandler(async (req, res) => {
 // POST /authentication/login
 exports.loginUser = asyncHandler(async (req, res) => {
     const { userid, userpass } = req.body;
-    const token = await userService.loginUser(userid, userpass);
-    res.status(200).json({ token });
+    const authResult = await userService.loginUser(userid, userpass);
+    res.status(200).json(authResult);
 });
 
 // POST /create

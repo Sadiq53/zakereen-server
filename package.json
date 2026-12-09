@@ -3,7 +3,10 @@
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test --test-force-exit --test-concurrency=1 --test-timeout=180000 \"tests/**/*.test.js\"",
+    "test:unit": "node --test --test-force-exit --test-concurrency=1 --test-timeout=60000 \"tests/unit/*.test.js\"",
+    "test:api": "node --test --test-force-exit --test-concurrency=1 --test-timeout=180000 \"tests/api/*.test.js\"",
+    "test:smoke": "node --test --test-force-exit --test-timeout=60000 tests/smoke.test.js"
   },
   "author": "",
   "license": "ISC",

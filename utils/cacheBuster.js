@@ -1,57 +1,87 @@
+const mongoose = require('mongoose');
 const cacheService = require('../services/cacheService');
 const logger = require('./logger');
 
-/**
- * Mongoose Plugin to automatically invalidate Redis caches when data mutates.
- */
-module.exports = function cacheBusterPlugin(schema, options) {
-    const bustCache = async (doc, next) => {
-        if (!doc) {
-            if (next) return next();
-            return;
-        }
-        
-        try {
-            const docs = Array.isArray(doc) ? doc : [doc];
-            for (const d of docs) {
-                if (d.tenantId) {
-                    await cacheService.invalidateTenant(d.tenantId.toString());
-                }
+// Fields whose isolated updates should NOT bust analytics/stats caches
+const NON_ANALYTIC_FIELDS = new Set([
+    'fcmTokens',
+    'updatedat',
+    'updatedAt',
+    'notifiedStarted',
+    'notifiedReminder',
+]);
+
+function isNonAnalyticUpdate(update) {
+    if (!update || typeof update !== 'object') return false;
+    const touched = new Set();
+    for (const [k, v] of Object.entries(update)) {
+        if (k.startsWith('$')) {
+            if (v && typeof v === 'object') {
+                Object.keys(v).forEach((field) => touched.add(field));
             }
-            // Always bust global cache since it aggregates across tenants
-            await cacheService.invalidateGlobal();
-        } catch (error) {
-            logger.error('[CacheBuster] Error busting cache via document:', error);
+        } else {
+            touched.add(k);
         }
-        if (next) next();
+    }
+    if (touched.size === 0) return false;
+    for (const field of touched) {
+        if (!NON_ANALYTIC_FIELDS.has(field)) return false;
+    }
+    return true;
+}
+
+/**
+ * Mongoose Plugin to automatically invalidate versioned Redis caches when
+ * analytic-relevant data mutates. Non-blocking fire-and-forget invalidation
+ * avoids adding Redis round-trip latency to write queries.
+ */
+module.exports = function cacheBusterPlugin(schema) {
+    const bustForDocs = (doc) => {
+        if (!doc) return;
+        const docs = Array.isArray(doc) ? doc : [doc];
+        const tenantIds = new Set();
+        for (const d of docs) {
+            if (d && d.tenantId) {
+                tenantIds.add(d.tenantId.toString());
+            }
+        }
+        Promise.all([
+            ...Array.from(tenantIds).map((tid) => cacheService.invalidateTenant(tid)),
+            cacheService.invalidateGlobal(),
+        ]).catch((error) => {
+            logger.error('[CacheBuster] Error busting cache via document:', error);
+        });
+    };
+
+    const handleDocQueryBust = function (doc) {
+        const update = typeof this.getUpdate === 'function' ? this.getUpdate() : null;
+        if (isNonAnalyticUpdate(update)) return;
+        bustForDocs(doc);
     };
 
     // Document Middleware
-    schema.post('save', bustCache);
-    schema.post('remove', bustCache);
-    schema.post('insertMany', bustCache);
-    
-    // Query Middleware (returns modified document)
-    schema.post('findOneAndUpdate', bustCache);
-    schema.post('findOneAndDelete', bustCache);
-    schema.post('findOneAndReplace', bustCache);
-    
-    // Query Middleware (returns operation result, doc not accessible)
-    const handleQueryBust = async function(res, next) {
-        try {
-            const filter = this.getFilter();
-            if (filter && filter.tenantId) {
-                // If the query filter contains a tenantId, invalidate that tenant
-                await cacheService.invalidateTenant(filter.tenantId.toString());
-            } else {
-                // If it's an update by _id, we might not have tenantId. 
-                // We could pre-fetch it, but busting global is a safe minimum.
-            }
-            await cacheService.invalidateGlobal();
-        } catch (error) {
-            logger.error('[CacheBuster] Error busting cache via query:', error);
+    schema.post('save', bustForDocs);
+    schema.post('remove', bustForDocs);
+    schema.post('insertMany', bustForDocs);
+
+    // Query Middleware returning modified doc
+    schema.post('findOneAndUpdate', handleDocQueryBust);
+    schema.post('findOneAndDelete', bustForDocs);
+    schema.post('findOneAndReplace', handleDocQueryBust);
+
+    // Query Middleware without doc access
+    const handleQueryBust = function () {
+        const update = typeof this.getUpdate === 'function' ? this.getUpdate() : null;
+        if (isNonAnalyticUpdate(update)) return;
+
+        const filter = typeof this.getFilter === 'function' ? this.getFilter() : null;
+        const promises = [cacheService.invalidateGlobal()];
+        if (filter && filter.tenantId && (typeof filter.tenantId === 'string' || filter.tenantId instanceof mongoose.Types.ObjectId)) {
+            promises.push(cacheService.invalidateTenant(filter.tenantId.toString()));
         }
-        if (next) next();
+        Promise.all(promises).catch((error) => {
+            logger.error('[CacheBuster] Error busting cache via query:', error);
+        });
     };
 
     schema.post('updateOne', handleQueryBust);

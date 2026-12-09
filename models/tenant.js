@@ -3,7 +3,7 @@ const mongoose = require('mongoose');
 const tenantSchema = new mongoose.Schema(
     {
         name: { type: String, required: true },
-        slug: { type: String, required: true, unique: true, lowercase: true, trim: true },
+        slug: { type: String, required: true, lowercase: true, trim: true },
         status: {
             type: String,
             enum: ['pending_setup', 'active', 'suspended', 'archived', 'deleted'],
@@ -14,6 +14,7 @@ const tenantSchema = new mongoose.Schema(
             timezone: { type: String, default: 'Asia/Kolkata' },
             locale: { type: String, default: 'en' },
             hijriOffset: { type: Number, default: 0 },
+            announcementEnabled: { type: Boolean, default: true },
         },
         address: { type: String, default: '' },
         contactEmail: { type: String, default: '' },

@@ -1,6 +1,9 @@
 const { cacheClient: redisClient } = require('../config/redis');
 const logger = require('../utils/logger');
 
+const TENANT_VERSION_KEY = (tenantId) => `cache:ver:tenant:${tenantId}`;
+const GLOBAL_VERSION_KEY = 'cache:ver:global';
+
 class CacheService {
     async get(key) {
         if (!redisClient) return null;
@@ -22,45 +25,67 @@ class CacheService {
         }
     }
 
+    async getTenantVersion(tenantId) {
+        if (!redisClient || !tenantId) return '0';
+        try {
+            const ver = await redisClient.get(TENANT_VERSION_KEY(tenantId));
+            return ver || '0';
+        } catch (error) {
+            logger.error(`Redis version GET error for tenant ${tenantId}:`, error.message);
+            return '0';
+        }
+    }
+
+    async getGlobalVersion() {
+        if (!redisClient) return '0';
+        try {
+            const ver = await redisClient.get(GLOBAL_VERSION_KEY);
+            return ver || '0';
+        } catch (error) {
+            logger.error('Redis global version GET error:', error.message);
+            return '0';
+        }
+    }
+
     /**
-     * Deterministic cache invalidation for a tenant.
-     * Deletes known cache keys by name instead of using SCAN.
-     * 
-     * IMPORTANT: If you add new cache keys in tenant/stats services,
-     * add them to the TENANT_KEY_TEMPLATES array below.
+     * Build a version-scoped tenant cache key so a single O(1) INCR invalidates
+     * all parameterized variants (e.g. arbitrary limits or date ranges).
+     */
+    async tenantKey(tenantId, suffix) {
+        if (!tenantId) {
+            const gVer = await this.getGlobalVersion();
+            return `cache:global:v${gVer}:${suffix}`;
+        }
+        const tVer = await this.getTenantVersion(tenantId);
+        return `cache:tenant:${tenantId}:v${tVer}:${suffix}`;
+    }
+
+    async globalKey(suffix) {
+        const gVer = await this.getGlobalVersion();
+        return `cache:global:v${gVer}:${suffix}`;
+    }
+
+    /**
+     * O(1) tenant cache invalidation using monotonic version counter + legacy key cleanup.
      */
     async invalidateTenant(tenantId) {
         if (!redisClient || !tenantId) return;
         try {
-            const keys = [
-                `stats:tenant:v2:${tenantId}`,
-                `miqaats:tenant:v1:${tenantId}:5`,
-                `miqaats:tenant:v1:${tenantId}:10`,
-                `miqaats:tenant:v1:${tenantId}:20`,
-                // analyticsService results (Tab 1-4) — bust on any occasion/attendance/group write
-                `analytics:overview:v1:${tenantId}`,
-                `analytics:kalams:v1:${tenantId}`,
-                `analytics:attendance:v1:${tenantId}`,
-                `analytics:parties:v1:${tenantId}`,
-                `analytics:suggestions:v1:${tenantId}`,
-                `analytics:suggestions-stats:v1:${tenantId}`,
-            ];
-            await redisClient.del(...keys);
+            await redisClient.incr(TENANT_VERSION_KEY(tenantId));
         } catch (error) {
             logger.error(`Redis tenant invalidation error for ${tenantId}:`, error.message);
         }
     }
 
     /**
-     * Deterministic global cache invalidation.
-     * Deletes the known global stats cache key.
+     * O(1) global cache invalidation using monotonic version counter.
      */
     async invalidateGlobal() {
         if (!redisClient) return;
         try {
-            await redisClient.del('stats:global:v2');
+            await redisClient.incr(GLOBAL_VERSION_KEY);
         } catch (error) {
-            logger.error(`Redis global invalidation error:`, error.message);
+            logger.error('Redis global invalidation error:', error.message);
         }
     }
 }

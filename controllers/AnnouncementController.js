@@ -1,20 +1,11 @@
-const expressAsyncHandler = require("express-async-handler");
-const announcementService = require("../services/announcementService");
-const { z } = require('zod');
-const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
-const { S3Client, PutObjectCommand } = require("@aws-sdk/client-s3");
-const crypto = require("crypto");
+const expressAsyncHandler = require('express-async-handler');
+const announcementService = require('../services/announcementService');
+const AnnouncementGroup = require('../models/announcementGroup');
+const Tenant = require('../models/tenant');
+const User = require('../models/users');
+const { createPresignedUploadUrl } = require('../utils/s3Upload');
 const { announcementQueue } = require('../jobs/bullQueue');
-const logger = require("../utils/logger");
-
-// Minimal S3 Setup for presigned URLs (Media Attachments)
-const s3Client = new S3Client({
-    region: process.env.AWS_REGION || 'ap-south-1',
-    credentials: {
-        accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-    }
-});
+const logger = require('../utils/logger');
 
 const getGroups = expressAsyncHandler(async (req, res) => {
     const groups = await announcementService.getUserGroups(req.user);
@@ -23,39 +14,15 @@ const getGroups = expressAsyncHandler(async (req, res) => {
 
 const getMessages = expressAsyncHandler(async (req, res) => {
     const { groupId } = req.params;
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 50;
+    const { page, limit } = req.query;
 
     const messages = await announcementService.getGroupMessages(groupId, req.user, page, limit);
     res.status(200).json({ success: true, messages });
 });
 
-const postMessageSchema = z.object({
-    content: z.string().optional(),
-    media: z.array(z.object({
-        type: z.enum(['image', 'video', 'pdf', 'document']),
-        url: z.string().url(),
-        thumbnailUrl: z.string().optional(),
-        sizeBytes: z.number().optional(),
-        mimeType: z.string(),
-        fileName: z.string(),
-        s3Key: z.string()
-    })).optional(),
-    poll: z.object({
-        question: z.string(),
-        options: z.array(z.object({
-            id: z.string(),
-            text: z.string()
-        })).min(2).max(12),
-        multipleAnswers: z.boolean().default(false)
-    }).optional()
-}).refine(data => data.content || (data.media && data.media.length > 0) || data.poll, {
-    message: "Message must contain either content, media, or a poll"
-});
-
 const postMessage = expressAsyncHandler(async (req, res) => {
     const { groupId } = req.params;
-    const validatedData = postMessageSchema.parse(req.body);
+    const validatedData = req.body;
 
     const message = await announcementService.postMessage(
         groupId,
@@ -66,7 +33,7 @@ const postMessage = expressAsyncHandler(async (req, res) => {
     );
 
     // Fire-and-forget: dispatch push notification via BullMQ (zero API latency impact)
-    const group = await require('../models/announcementGroup').findById(groupId, 'name').lean();
+    const group = await AnnouncementGroup.findById(groupId, 'name').lean();
     announcementQueue.add('push-notification', {
         groupId,
         groupName: group?.name || 'Announcement',
@@ -75,7 +42,7 @@ const postMessage = expressAsyncHandler(async (req, res) => {
         content: validatedData.content || '',
         mediaType: validatedData.media?.[0]?.type || null,
         pollQuestion: validatedData.poll?.question || null,
-    }).catch(err => logger.error('[Announcement] Failed to enqueue push job:', err));
+    }).catch((err) => logger.error('[Announcement] Failed to enqueue push job:', err));
 
     res.status(201).json({ success: true, message });
 });
@@ -84,15 +51,7 @@ const toggleReaction = expressAsyncHandler(async (req, res) => {
     const { groupId, messageId } = req.params;
     const { emoji } = req.body;
 
-    if (!emoji) {
-        return res.status(400).json({ success: false, message: "Emoji is required" });
-    }
-
     const reactions = await announcementService.toggleReaction(groupId, messageId, req.user, emoji);
-    
-    // NOTE: Push notifications for reactions have been explicitly removed to 
-    // prevent notification fatigue in large groups (aligns with WhatsApp/Telegram behavior).
-
     res.status(200).json({ success: true, reactions });
 });
 
@@ -100,32 +59,20 @@ const votePoll = expressAsyncHandler(async (req, res) => {
     const { groupId, messageId } = req.params;
     const { optionIds } = req.body;
 
-    if (!Array.isArray(optionIds)) {
-        return res.status(400).json({ success: false, message: "optionIds must be an array" });
-    }
-
     const poll = await announcementService.votePoll(groupId, messageId, req.user, optionIds);
-
-    // NOTE: Push notifications for poll votes have been explicitly removed to 
-    // prevent notification fatigue in large groups (aligns with WhatsApp/Telegram behavior).
-
     res.status(200).json({ success: true, poll });
 });
 
-const createGroupSchema = z.object({
-    name: z.string().min(1),
-    description: z.string().optional(),
-    members: z.array(z.string()).optional() // Array of ObjectIds
-});
-
 const createGroup = expressAsyncHandler(async (req, res) => {
-    const validatedData = createGroupSchema.parse(req.body);
+    const validatedData = req.body;
 
     const group = await announcementService.createCustomGroup(
         req.user,
         validatedData.name,
         validatedData.description || '',
-        validatedData.members || []
+        validatedData.members || [],
+        validatedData.allowedSenders || [],
+        validatedData.tenantMembers || []
     );
 
     res.status(201).json({ success: true, group });
@@ -133,30 +80,21 @@ const createGroup = expressAsyncHandler(async (req, res) => {
 
 /**
  * Generate a presigned URL so the mobile app can upload media directly to S3.
- * This ensures the Node.js backend doesn't bottle-neck with heavy file uploads.
  */
 const getPresignedUploadUrl = expressAsyncHandler(async (req, res) => {
     const { fileName, mimeType } = req.body;
-    if (!fileName || !mimeType) return res.status(400).json({ success: false, message: "fileName and mimeType required" });
+    const folder = `announcements/${req.user.tenantId || 'global'}`;
 
-    // Generate unique key
-    const uniqueId = crypto.randomBytes(16).toString("hex");
-    const s3Key = `announcements/${req.user.tenantId || 'global'}/${uniqueId}-${fileName}`;
-
-    const command = new PutObjectCommand({
-        Bucket: process.env.S3_BUCKET_NAME,
-        Key: s3Key,
-        ContentType: mimeType,
+    const result = await createPresignedUploadUrl({
+        fileName,
+        mimeType,
+        folder,
+        expiresIn: 300,
     });
-
-    // URL expires in 5 minutes
-    const presignedUrl = await getSignedUrl(s3Client, command, { expiresIn: 300 });
 
     res.status(200).json({
         success: true,
-        uploadUrl: presignedUrl,
-        s3Key: s3Key,
-        publicUrl: `https://${process.env.S3_BUCKET_NAME}.s3.${process.env.AWS_REGION || 'ap-south-1'}.amazonaws.com/${s3Key}`
+        ...result,
     });
 });
 
@@ -183,10 +121,6 @@ const editMessage = expressAsyncHandler(async (req, res) => {
     const { groupId, messageId } = req.params;
     const { content } = req.body;
 
-    if (content === undefined || content === null) {
-        return res.status(400).json({ success: false, message: "Content is required" });
-    }
-
     const result = await announcementService.editMessage(groupId, messageId, req.user, content);
     res.status(200).json({ success: true, ...result });
 });
@@ -207,9 +141,7 @@ const deleteMessageForMe = expressAsyncHandler(async (req, res) => {
 
 const getGroupMedia = expressAsyncHandler(async (req, res) => {
     const { groupId } = req.params;
-    const type = req.query.type || 'images'; // 'images' | 'docs' | 'links'
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 30;
+    const { type, page, limit } = req.query;
 
     const media = await announcementService.getGroupMedia(groupId, req.user, type, page, limit);
     res.status(200).json({ success: true, media });
@@ -228,6 +160,32 @@ const unpinMessage = expressAsyncHandler(async (req, res) => {
     res.status(200).json({ success: true, ...result });
 });
 
+const getServiceStatus = expressAsyncHandler(async (req, res) => {
+    const user = req.user;
+    if (!user.tenantId) return res.status(200).json({ success: true, enabled: true });
+    const tenant = await Tenant.findById(user.tenantId).select('settings').lean();
+    const enabled = tenant?.settings?.announcementEnabled !== false;
+    res.status(200).json({ success: true, enabled });
+});
+
+const getEligibleMembers = expressAsyncHandler(async (req, res) => {
+    if (!['rootadmin', 'superadmin'].includes(req.user.role)) {
+        return res.status(403).json({ success: false, error: 'Access denied.' });
+    }
+    const tenantFilter = req.user.role === 'rootadmin'
+        ? { status: 'active' }
+        : { _id: req.user.tenantId, status: 'active' };
+    const tenants = await Tenant.find(tenantFilter, '_id name slug').lean();
+    const userFilter = req.user.role === 'rootadmin'
+        ? {}
+        : { tenantId: req.user.tenantId };
+    const users = await User.find(userFilter, '_id fullname userid title belongsto tenantId profileImage')
+        .sort({ fullname: 1 })
+        .limit(1000)
+        .lean();
+    res.status(200).json({ success: true, tenants, users });
+});
+
 module.exports = {
     getGroups,
     getMessages,
@@ -243,5 +201,7 @@ module.exports = {
     deleteMessageForMe,
     getGroupMedia,
     pinMessage,
-    unpinMessage
+    unpinMessage,
+    getServiceStatus,
+    getEligibleMembers,
 };

@@ -1,18 +1,21 @@
-const moment = require('moment-hijri');
 const islamicEvents = require('../constants/islamicEvents');
 const userClient = require('../models/users');
 const { sendMulticastNotification, buildDataPayload } = require('../utils/fcmUtils');
+const { gregorianToHijri } = require('../utils/hijri');
 const logger = require('../utils/logger');
 
 /**
  * Sweeps for high-priority Miqaats happening tomorrow and alerts all admins.
+ * Uses the app's canonical Bohra tabular calendar (utils/hijri) — NOT moment-hijri —
+ * so reminders match the exact Hijri dates the app displays and stores.
  */
 async function checkMiqaatReminders() {
     try {
-        // Calculate tomorrow's Hijri Date
-        const tomorrow = moment().add(1, 'days');
-        const hMonth = tomorrow.iMonth();
-        const hDate = tomorrow.iDate();
+        // Tomorrow's Hijri date, in the same calendar the app uses everywhere.
+        const tomorrow = new Date(Date.now() + 86400000);
+        const h = gregorianToHijri(tomorrow);
+        const hMonth = h.month; // 0-indexed, matches islamicEvents `month`
+        const hDate = h.day;
 
         // Find matching events
         const eventMatch = islamicEvents.find(e => e.month === hMonth && e.date === hDate);

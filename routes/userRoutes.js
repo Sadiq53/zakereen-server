@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const userController = require('../controllers/UserController');
-const { verifyToken, authGroup, authAdmin } = require('../middlewares/auth');
+const { verifyToken, authGroup } = require('../middlewares/auth');
 const { resolveTenant } = require('../middlewares/resolveTenant');
 const validateRequest = require('../middlewares/validateRequest');
 const {
@@ -9,28 +9,32 @@ const {
     createUserSchema,
     updateUserSchema,
     updateUserTitleSchema,
-    addFcmTokenSchema
+    addFcmTokenSchema,
+    bulkInsertSchema,
+    transferPartySchema,
+    transferJamaatSchema,
+    paginatedUsersQuerySchema,
 } = require('../validators/userValidators');
 
 // GET /me — Any authenticated user can fetch their own profile
 router.get('/me', verifyToken, resolveTenant, userController.getMe);
 
-// GET / — List all users (any authenticated user can view all users)
+// GET / — List all users (tenant-scoped)
 router.get('/', verifyToken, resolveTenant, userController.getAllUsers);
 
 // GET /fetch/paginated — Paginated, filterable user list
-router.get('/fetch/paginated', verifyToken, resolveTenant, userController.fetchPaginated);
+router.get('/fetch/paginated', verifyToken, resolveTenant, validateRequest({ query: paginatedUsersQuerySchema }), userController.fetchPaginated);
 
 // PUT /update/:id/title — Update a user's title
 router.put('/update/:id/title', authGroup, resolveTenant, validateRequest({ body: updateUserTitleSchema }), userController.updateUserTitle);
 
-// GET /fetch/:id — Any authenticated user can fetch a specific user
+// GET /fetch/:id — Fetch a specific user (tenant-scoped)
 router.get('/fetch/:id', verifyToken, resolveTenant, userController.getUserById);
 
-// GET /count — Count all users (authenticated only)
+// GET /count — Count all users (tenant-scoped)
 router.get('/count', verifyToken, resolveTenant, userController.getUserCount);
 
-// GET /count/:group — Count users in a specific group (authenticated only)
+// GET /count/:group — Count users in a specific group
 router.get('/count/:group', verifyToken, resolveTenant, userController.getGroupUserCount);
 
 // DELETE /remove/:id — Delete a user
@@ -43,7 +47,7 @@ router.post('/authentication/login', validateRequest({ body: loginSchema }), use
 router.post('/create', authGroup, resolveTenant, validateRequest({ body: createUserSchema }), userController.createUser);
 
 // POST /bulk-insert — Bulk insert users
-router.post('/bulk-insert', authGroup, resolveTenant, userController.bulkInsertUsers);
+router.post('/bulk-insert', authGroup, resolveTenant, validateRequest({ body: bulkInsertSchema }), userController.bulkInsertUsers);
 
 // PATCH /update/:userid — Update a user
 router.patch('/update/:userid', verifyToken, resolveTenant, validateRequest({ body: updateUserSchema }), userController.updateUser);
@@ -55,9 +59,9 @@ router.put('/fcm-token', verifyToken, resolveTenant, validateRequest({ body: add
 router.delete('/fcm-token', verifyToken, resolveTenant, validateRequest({ body: addFcmTokenSchema }), userController.removeFcmToken);
 
 // POST /:userid/transfer-party — Transfer a user to a different party
-router.post('/:userid/transfer-party', authGroup, resolveTenant, userController.transferParty);
+router.post('/:userid/transfer-party', authGroup, resolveTenant, validateRequest({ body: transferPartySchema }), userController.transferParty);
 
-// POST /:userid/transfer-jamaat — Transfer a user to a different Jamaat (Super/Root Admin only)
-router.post('/:userid/transfer-jamaat', authGroup, resolveTenant, userController.transferJamaat);
+// POST /:userid/transfer-jamaat — Transfer a user to a different Jamaat (Root Admin only)
+router.post('/:userid/transfer-jamaat', authGroup, resolveTenant, validateRequest({ body: transferJamaatSchema }), userController.transferJamaat);
 
 module.exports = router;

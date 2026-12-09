@@ -1,7 +1,3 @@
-const { Redis } = require("ioredis")
+const { cacheClient } = require('../config/redis');
 
-const client = new Redis({
-    maxRetriesPerRequest: null
-})
-
-module.exports = client
+module.exports = cacheClient;

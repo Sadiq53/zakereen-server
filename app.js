@@ -1,27 +1,33 @@
 // ── Boot-time validation (must be first) ─────────────────────────────────────
 require('dotenv').config();
-// const validateEnv = require('./config/validateEnv');
-// validateEnv();
+const validateEnv = require('./config/validateEnv');
+validateEnv();
 // ──────────────────────────────────────────────────────────────────────────────
 
-const express = require('express')
-const app = express();
-const path = require('path')
-const cors = require('cors')
-const helmet = require('helmet')
-const compression = require('compression')
-const rateLimit = require('express-rate-limit')
-const routes = require('./config/allRoutes')
-
-const { initializeSocket } = require("./config/socket");
-const { seedRootAdmin } = require("./config/seedAdmin");
-
-
-const { requestContextMiddleware } = require('./middlewares/requestContext');
+const http = require('http');
+const express = require('express');
+const path = require('path');
+const cors = require('cors');
+const helmet = require('helmet');
+const compression = require('compression');
+const rateLimit = require('express-rate-limit');
 const pinoHttp = require('pino-http');
+const mongoose = require('mongoose');
+
+const { connectDB } = require('./config/dataBase');
+const { closeRedisClients } = require('./config/redis');
+const routes = require('./config/allRoutes');
+const { initializeSocket, closeSocket } = require('./config/socket');
+const { seedRootAdmin } = require('./config/seedAdmin');
+const { requestContextMiddleware } = require('./middlewares/requestContext');
+const errorHandler = require('./middlewares/errorHandler');
+const AppError = require('./utils/AppError');
+const { initializeWorker, sweepStaleOccasions, closeQueuesAndWorkers } = require('./jobs/bullQueue');
 const logger = require('./utils/logger');
 
-// Trust proxy (required when behind ngrok, nginx, or any reverse proxy)
+const app = express();
+
+// Trust proxy (required when behind ngrok, nginx, Render, or any reverse proxy)
 app.set('trust proxy', 1);
 
 // Initialize Request Context (AsyncLocalStorage)
@@ -31,7 +37,7 @@ app.use(requestContextMiddleware);
 app.use(pinoHttp({
     logger,
     autoLogging: {
-        ignore: (req) => req.url === '/api/v1/health'
+        ignore: (req) => req.url === '/api/v1/health',
     },
     customLogLevel: function (req, res, err) {
         if (res.statusCode >= 500 || err) return 'error';
@@ -46,69 +52,140 @@ app.use(pinoHttp({
 // Disable ETags to prevent React Native 304 empty body bug
 app.set('etag', false);
 
-// Rate limiting configuration
-const limiter = rateLimit({
-    windowMs: 5 * 60 * 1000, // 5 minutes
-    max: 300, // Limit each IP to 300 requests per 5 minutes globally
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: 'Too many requests from this IP, please try again after 5 minutes'
-});
-
-const loginLimiter = rateLimit({
-    windowMs: 5 * 60 * 1000, // 5 minutes
-    max: 10, // Limit each IP to 10 login requests per 5 minutes
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: 'Too many login attempts from this IP, please try again after 5 minutes'
-});
-
-// Apply rate limiting
-app.use('/api/v1/auth/login', loginLimiter);
-app.use(limiter);
-
 // Security Headers
 app.use(helmet());
 
 // Compress response bodies
 app.use(compression());
 
-app.use(express.json());
-app.use(express.static(path.join(__dirname, 'assets')))
-app.use(express.urlencoded({ extended : true }))
+// CORS configuration
 const allowedOrigins = process.env.ALLOWED_ORIGINS
-    ? process.env.ALLOWED_ORIGINS.split(',')
+    ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
     : ['http://localhost:3000', 'http://localhost:3001'];
+
 app.use(cors({
     origin: allowedOrigins,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Tenant-Id'],
-    credentials: true
+    allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'X-Tenant-Id',
+        'ngrok-skip-browser-warning',
+        'Cache-Control',
+        'Pragma',
+    ],
+    credentials: true,
 }));
 
-app.use(routes)
+// Body parsers with explicit payload caps
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+app.use(express.static(path.join(__dirname, 'assets')));
 
-// Remove legacy node-cron schedule jobs
+// Rate limiting configuration
+const limiter = rateLimit({
+    windowMs: 5 * 60 * 1000,
+    max: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Too many requests from this IP, please try again after 5 minutes' },
+});
 
-const errorHandler = require('./middlewares/errorHandler');
+const loginLimiter = rateLimit({
+    windowMs: 5 * 60 * 1000,
+    max: 15,
+    skipSuccessfulRequests: true,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Too many failed login attempts from this IP, please try again after 5 minutes' },
+});
+
+app.use('/api/v1/users/authentication/login', loginLimiter);
+app.use(limiter);
+
+// Application routes
+app.use(routes);
+
+// Structured JSON 404 for unknown routes
+app.use((req, res, next) => {
+    next(new AppError(`Route not found: ${req.method} ${req.originalUrl}`, 404));
+});
 
 // Global Error Handler
 app.use(errorHandler);
 
-const { initializeWorker, sweepStaleOccasions } = require('./jobs/bullQueue');
-
-const port = process.env.PORT || 8080
-const server = app.listen(port, async () => {
-    console.log(`Server is running on : ${port}`)
-    await seedRootAdmin();
-    
-    // Initialize BullMQ background event worker
-    initializeWorker();
-    console.log(`BullMQ Worker initialized successfully`);
-
-    // Sweep stale occasions that missed their end jobs (e.g. server was down)
-    await sweepStaleOccasions();
-})
-
+const port = process.env.PORT || 8080;
+const server = http.createServer(app);
 initializeSocket(server);
 
+let isShuttingDown = false;
+
+async function gracefulShutdown(signal, exitCode = 0) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+
+    logger.info({ signal }, 'Graceful shutdown initiated');
+    const forceTimer = setTimeout(() => {
+        logger.error('Graceful shutdown timed out; forcing exit');
+        process.exit(1);
+    }, 10000);
+    forceTimer.unref();
+
+    try {
+        await new Promise((resolve) => {
+            if (!server.listening) return resolve();
+            server.close(() => resolve());
+            if (typeof server.closeIdleConnections === 'function') {
+                server.closeIdleConnections();
+            }
+        });
+        await closeQueuesAndWorkers();
+        await closeSocket();
+        if (mongoose.connection.readyState !== 0) {
+            await mongoose.connection.close();
+        }
+        await closeRedisClients();
+        logger.info('Graceful shutdown complete');
+        process.exit(exitCode);
+    } catch (err) {
+        logger.error({ err }, 'Error during graceful shutdown');
+        process.exit(1);
+    }
+}
+
+async function bootstrap() {
+    try {
+        await connectDB();
+
+        await new Promise((resolve) => {
+            server.listen(port, resolve);
+        });
+        logger.info(`Server is running on : ${port}`);
+
+        await seedRootAdmin();
+
+        initializeWorker();
+        logger.info('BullMQ Worker initialized successfully');
+
+        await sweepStaleOccasions();
+    } catch (err) {
+        logger.fatal({ err }, 'Server failed to bootstrap');
+        await gracefulShutdown('BOOTSTRAP_ERROR', 1);
+    }
+}
+
+if (require.main === module) {
+    process.on('SIGTERM', () => gracefulShutdown('SIGTERM', 0));
+    process.on('SIGINT', () => gracefulShutdown('SIGINT', 0));
+    process.on('unhandledRejection', (reason) => {
+        logger.error({ err: reason }, 'Unhandled Promise Rejection');
+    });
+    process.on('uncaughtException', (err) => {
+        logger.fatal({ err }, 'Uncaught Exception — shutting down');
+        gracefulShutdown('uncaughtException', 1);
+    });
+
+    bootstrap();
+}
+
+module.exports = { app, server, bootstrap, gracefulShutdown };

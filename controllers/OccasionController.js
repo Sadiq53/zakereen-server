@@ -5,7 +5,7 @@ const { resolveWriteTenant } = require('../utils/tenantScope');
 // POST /create
 exports.createOccasion = asyncHandler(async (req, res) => {
     let targetTenantId = resolveWriteTenant(req);
-    const newOccasion = await occasionService.createOccasion(targetTenantId, req.body);
+    const newOccasion = await occasionService.createOccasion(targetTenantId, req.body, req.user);
     res.status(201).json(newOccasion);
 });
 
@@ -33,8 +33,21 @@ exports.endOccasion = asyncHandler(async (req, res) => {
 // PATCH /attendance/:id
 exports.updateAttendance = asyncHandler(async (req, res) => {
     const { id } = req.params;
-    const updatedDoc = await occasionService.updateAttendance(req.user, id, req.body);
-    res.status(200).json({ success: true, data: updatedDoc });
+    const { occasion, attendanceResult } = await occasionService.updateAttendance(req.user, id, req.body);
+    res.status(200).json({ success: true, data: occasion, attendanceResult });
+});
+
+// POST /presence
+exports.reportPresence = asyncHandler(async (req, res) => {
+    const result = await occasionService.reportPresence(req.user, req.tenantId || req.userTenantId, req.body);
+    res.status(200).json(result);
+});
+
+// GET /:id/presence-status
+exports.getPresenceStatus = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const result = await occasionService.getPresenceStatus(req.user, id);
+    res.status(200).json(result);
 });
 
 // DELETE /remove/:id

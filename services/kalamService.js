@@ -1,4 +1,5 @@
 const Kalam = require('../models/kalam');
+const { escapeRegex } = require('../utils/regexUtils');
 
 const normalizeString = (str) => {
     if (!str) return '';
@@ -24,8 +25,8 @@ const bigramSimilarity = (b1, b2) => {
 
 exports.fetchKalams = async (tenantId, searchQuery) => {
     let query = {}; // Cross-tenant: fetch all
-    if (searchQuery) {
-        query.name = { $regex: new RegExp(searchQuery, 'i') };
+    if (searchQuery && String(searchQuery).trim()) {
+        query.name = { $regex: new RegExp(escapeRegex(String(searchQuery).trim()), 'i') };
     }
     // Return max 50 kalams for autocomplete
     return await Kalam.find(query).sort({ name: 1 }).limit(50);
@@ -45,6 +46,9 @@ exports.syncKalams = async (tenantId, items) => {
     }));
 
     const results = [];
+    const pendingInserts = [];
+    const seenNewKeys = new Map();
+
     for (const item of items) {
         if (!item || !item.name || typeof item.name !== 'string') continue;
         const originalName = item.name.trim();
@@ -60,7 +64,6 @@ exports.syncKalams = async (tenantId, items) => {
         if (inputBigrams.size === 0) {
             matchedKalam = kalamsCache.find(k => k.normalizedName === normalizedInput);
         } else {
-            // Find the best match using Bigram Set Intersection
             let bestSim = 0;
             let bestMatch = null;
 
@@ -72,27 +75,44 @@ exports.syncKalams = async (tenantId, items) => {
                 }
             }
 
-            if (bestSim >= 0.85) { // 85% match threshold
+            if (bestSim >= 0.85) {
                 matchedKalam = bestMatch;
             }
         }
-        
+
         if (matchedKalam) {
             results.push(matchedKalam);
-        } else {
-            // Create new Kalam globally
-            const newKalam = await Kalam.create({ name: originalName, type: itemType });
-            results.push(newKalam);
-            
-            // Add to in-memory cache to prevent intra-batch duplicates
+        } else if (!seenNewKeys.has(originalName)) {
+            const doc = {
+                name: originalName,
+                type: itemType,
+                createdat: new Date(),
+                updatedat: new Date(),
+            };
+            seenNewKeys.set(originalName, doc);
+            pendingInserts.push(doc);
+
             kalamsCache.push({
-                _id: newKalam._id,
-                name: newKalam.name,
-                type: newKalam.type,
+                name: originalName,
+                type: itemType,
                 normalizedName: normalizedInput,
-                bigrams: inputBigrams
+                bigrams: inputBigrams,
             });
         }
     }
+
+    if (pendingInserts.length > 0) {
+        try {
+            const inserted = await Kalam.insertMany(pendingInserts, { ordered: false });
+            results.push(...inserted);
+        } catch (err) {
+            if (err && Array.isArray(err.insertedDocs)) {
+                results.push(...err.insertedDocs);
+            } else if (err && err.code !== 11000) {
+                throw err;
+            }
+        }
+    }
+
     return results;
 };

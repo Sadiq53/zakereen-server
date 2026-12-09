@@ -1,5 +1,3 @@
-const Redis = require('ioredis');
+const { bullClient } = require('../config/redis');
 
-const redisClient = new Redis();
-
-module.exports = redisClient;
+module.exports = bullClient;

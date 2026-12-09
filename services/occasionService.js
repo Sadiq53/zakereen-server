@@ -1,54 +1,68 @@
 const occasionClient = require('../models/occassion');
 const Kalam = require('../models/kalam');
+const Tenant = require('../models/tenant');
 const mongoose = require('mongoose');
 const { invalidateTenantStats } = require('./tenantService');
 const { tenantQuery, tenantMatch } = require('../utils/tenantScope');
+const { withTransaction, sessionOpts } = require('../utils/withTransaction');
+const {
+    DEFAULT_TIMEZONE,
+    resolveOccasionTimestamps,
+    getDayRangeInTimezone,
+    getMonthRangeInTimezone,
+    getYearRangeInTimezone,
+} = require('../utils/timezone');
 
-// ─── Islamic Calendar (replicated from mobile calendarUtils.ts) ──────
-const ISLAMIC_REF_DATE = new Date('2024-07-07');
-const ISLAMIC_REF_YEAR = 1446;
-const MS_PER_DAY = 86400000;
-
-function getIslamicMonthLengths(year) {
-    const leapYears = [2, 5, 7, 10, 13, 16, 18, 21, 24, 26, 29];
-    const yearInCycle = ((year - 1) % 30) + 1;
-    const isLeap = leapYears.includes(yearInCycle);
-    return [30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, isLeap ? 30 : 29];
+async function getTenantTimezone(tenantId) {
+    if (!tenantId) return DEFAULT_TIMEZONE;
+    const tenant = await Tenant.findById(tenantId).select('settings.timezone').lean();
+    return tenant?.settings?.timezone || DEFAULT_TIMEZONE;
 }
 
+async function upsertEventKalams(events) {
+    if (!Array.isArray(events) || events.length === 0) return;
+    const now = new Date();
+    const ops = [];
+    const seen = new Set();
+    for (const ev of events) {
+        if (!ev || !ev.name) continue;
+        const trimmedName = String(ev.name).trim();
+        if (!trimmedName || seen.has(trimmedName)) continue;
+        seen.add(trimmedName);
+        ops.push({
+            updateOne: {
+                filter: { name: trimmedName },
+                update: {
+                    $setOnInsert: {
+                        name: trimmedName,
+                        type: ev.type || 'salam',
+                        createdat: now,
+                        updatedat: now,
+                    },
+                },
+                upsert: true,
+            },
+        });
+    }
+    if (ops.length > 0) {
+        await Kalam.bulkWrite(ops, { ordered: false }).catch(() => { /* ignore parallel upsert races */ });
+    }
+}
+
+// ─── Islamic Calendar — single shared engine (utils/hijri.js) ────────
+const MS_PER_DAY = 86400000;
+const { gregorianToHijri } = require('../utils/hijri');
+
+// Returns { year, month(0-indexed), day } for occasion.hijri_date (or null).
+// Uses the app's canonical Bohra tabular calendar so mobile & server agree.
 function getIslamicDate(gregDate) {
-    const d = new Date(gregDate);
-    const daysSinceRef = Math.floor((d.getTime() - ISLAMIC_REF_DATE.getTime()) / MS_PER_DAY);
-    if (isNaN(daysSinceRef)) return null;
-
-    let year = ISLAMIC_REF_YEAR;
-    let dayCounter = daysSinceRef;
-
-    while (true) {
-        const yearLength = getIslamicMonthLengths(year).reduce((a, b) => a + b, 0);
-        if (dayCounter < 0) {
-            year--;
-            dayCounter += getIslamicMonthLengths(year).reduce((a, b) => a + b, 0);
-        } else if (dayCounter >= yearLength) {
-            dayCounter -= yearLength;
-            year++;
-        } else {
-            break;
-        }
-    }
-
-    const monthLengths = getIslamicMonthLengths(year);
-    let monthIndex = 0;
-    while (dayCounter >= monthLengths[monthIndex]) {
-        dayCounter -= monthLengths[monthIndex];
-        monthIndex++;
-    }
-
-    return { year, month: monthIndex, day: dayCounter + 1 };
+    const h = gregorianToHijri(gregDate);
+    return h ? { year: h.year, month: h.month, day: h.day } : null;
 }
 // ─── End Islamic Calendar ────────────────────────────────────────────
 const attendanceClient = require('../models/attendance');
 const userClient = require('../models/users');
+const groupClient = require('../models/group');
 const { emitOccasionCreated, emitOccasionUpdated, emitOccasionDeleted, emitAttendanceUpdated } = require('../utils/socketEmit');
 const { isAtLeast } = require('../middlewares/validateUtils');
 const sharp = require('sharp');
@@ -56,7 +70,8 @@ const { uploadToS3 } = require('../utils/s3Upload');
 const { dispatchNotification } = require('../utils/fcmUtils');
 const AppError = require('../utils/AppError');
 const { scheduleOccasionJobs, rescheduleOccasionJobs, cancelOccasionJobs } = require('../jobs/bullQueue');
-const { getDistanceInMeters } = require('../utils/geoUtils');
+const { getDistanceInMeters, validateLocationSample, evaluateGeofence } = require('../utils/geoUtils');
+const presenceService = require('./presenceService');
 const logger = require('../utils/logger');
 
 async function markAttendance(tenantId, userId, occasionId, status) {
@@ -171,7 +186,7 @@ function _mergeEventRatings(existingEvents, incomingEvents, restrictToCallerId =
     return updatedEvents;
 }
 
-exports.createOccasion = async (tenantId, occasionData) => {
+exports.createOccasion = async (tenantId, occasionData, caller = null) => {
     let {
         name,
         start_at: startAtIso,
@@ -202,39 +217,19 @@ exports.createOccasion = async (tenantId, occasionData) => {
         }
     }
 
+    const tz = await getTenantTimezone(tenantId);
+    const { start_at, ends_at } = resolveOccasionTimestamps(
+        startAtIso,
+        timeIso,
+        occasionData.duration || 180,
+        tz
+    );
 
-    if (!hijri_date && startAtIso) {
-        hijri_date = getIslamicDate(startAtIso);
+    if (!hijri_date) {
+        hijri_date = getIslamicDate(start_at);
     }
 
-    const startDateOnly = new Date(startAtIso);
-    if (isNaN(startDateOnly)) {
-        throw new AppError('Invalid start_at date', 400);
-    }
-    startDateOnly.setHours(0, 0, 0, 0);
-
-    let timeHours, timeMinutes;
-    if (typeof timeIso === 'string' && /^\d{2}:\d{2}$/.test(timeIso)) {
-        const parts = timeIso.split(':');
-        timeHours = parseInt(parts[0], 10);
-        timeMinutes = parseInt(parts[1], 10);
-    } else {
-        const timeDate = new Date(timeIso);
-        if (isNaN(timeDate)) {
-            throw new AppError('Invalid time format. Use ISO string or HH:mm', 400);
-        }
-        timeHours = timeDate.getHours();
-        timeMinutes = timeDate.getMinutes();
-    }
-
-    startDateOnly.setHours(timeHours, timeMinutes, 0, 0);
-    const durationMinutes = occasionData.duration || 180;
-    const ends_at = new Date(startDateOnly.getTime() + durationMinutes * 60 * 1000);
-
-    if (ends_at <= startDateOnly) {
-        throw new AppError('Ends time must be after start time', 400);
-    }
-
+    const now = new Date();
     const payload = {
         name,
         description,
@@ -246,45 +241,33 @@ exports.createOccasion = async (tenantId, occasionData) => {
         longitude,
         geoRestrictionEnabled: (latitude != null && longitude != null) ? (geoRestrictionEnabled !== false) : false,
         geofenceRadius,
-        start_at: startDateOnly,
+        start_at,
         ends_at,
         events,
         tenantId,
-        createdAt: new Date(),
-        updatedAt: new Date(),
+        createdat: now,
+        updatedat: now,
     };
 
     const newOccasion = new occasionClient(payload);
     await newOccasion.save();
 
-    // Auto-save any new kalams
-    if (events && Array.isArray(events)) {
-        for (const ev of events) {
-            if (ev.name) {
-                try {
-                    await Kalam.updateOne(
-                        { name: ev.name },
-                        { $setOnInsert: { name: ev.name, type: ev.type || 'salam', createdat: new Date(), updatedat: new Date() } },
-                        { upsert: true }
-                    );
-                } catch (err) {
-                    // Ignore duplicate key or parallel insert errors
-                }
-            }
-        }
-    }
+    await upsertEventKalams(events);
     
     // Schedule Event-Driven background jobs via BullMQ
     await scheduleOccasionJobs(newOccasion);
     
-    // Invalidate caches
-    invalidateTenantStats(tenantId);
+    // Invalidate caches before emitting/returning
+    await invalidateTenantStats(tenantId);
     
     emitOccasionCreated(newOccasion);
 
     try {
+        const excludeUserId = mongoose.Types.ObjectId.isValid(newOccasion.created_by)
+            ? String(newOccasion.created_by)
+            : (caller?._id ? String(caller._id) : null);
         await dispatchNotification('OCCASION_CREATED', newOccasion, {
-            excludeUserId: newOccasion.created_by
+            excludeUserId,
         });
     } catch (fcmError) {
         logger.error('FCM Broadcast Error:', fcmError);
@@ -325,33 +308,19 @@ exports.createPastOccasion = async (tenantId, occasionData, caller) => {
         }
     }
 
-    if (!hijri_date && startAtIso) {
-        hijri_date = getIslamicDate(startAtIso);
+    const tz = await getTenantTimezone(tenantId);
+    const { start_at, ends_at } = resolveOccasionTimestamps(
+        startAtIso,
+        timeIso,
+        occasionData.duration || 180,
+        tz
+    );
+
+    if (!hijri_date) {
+        hijri_date = getIslamicDate(start_at);
     }
 
-    const startDateOnly = new Date(startAtIso);
-    if (isNaN(startDateOnly)) {
-        throw new AppError('Invalid start_at date', 400);
-    }
-    startDateOnly.setHours(0, 0, 0, 0);
-
-    let timeHours, timeMinutes;
-    if (typeof timeIso === 'string' && /^\d{2}:\d{2}$/.test(timeIso)) {
-        const parts = timeIso.split(':');
-        timeHours = parseInt(parts[0], 10);
-        timeMinutes = parseInt(parts[1], 10);
-    } else {
-        const timeDate = new Date(timeIso);
-        if (isNaN(timeDate)) {
-            throw new AppError('Invalid time format. Use ISO string or HH:mm', 400);
-        }
-        timeHours = timeDate.getHours();
-        timeMinutes = timeDate.getMinutes();
-    }
-
-    startDateOnly.setHours(timeHours, timeMinutes, 0, 0);
-    const ends_at = new Date(startDateOnly.getTime() + 3 * 60 * 60 * 1000);
-
+    const now = new Date();
     const payload = {
         name,
         description,
@@ -363,13 +332,13 @@ exports.createPastOccasion = async (tenantId, occasionData, caller) => {
         longitude,
         geoRestrictionEnabled: (latitude != null && longitude != null) ? (geoRestrictionEnabled !== false) : false,
         geofenceRadius,
-        start_at: startDateOnly,
+        start_at,
         ends_at,
         events,
         tenantId,
         status: 'ended', // Force ended status
-        createdAt: new Date(),
-        updatedAt: new Date(),
+        createdat: now,
+        updatedat: now,
         attendees: []
     };
 
@@ -381,65 +350,53 @@ exports.createPastOccasion = async (tenantId, occasionData, caller) => {
             .map(id => id.toString());
     }
 
-    const newOccasion = new occasionClient(payload);
-    await newOccasion.save();
+    const newOccasion = await withTransaction(async (session) => {
+        const opts = sessionOpts(session);
+        const occDoc = new occasionClient(payload);
+        await occDoc.save(opts);
 
-    // Auto-save any new kalams
-    if (events && Array.isArray(events)) {
-        for (const ev of events) {
-            if (ev.name) {
-                try {
-                    await Kalam.updateOne(
-                        { name: ev.name },
-                        { $setOnInsert: { name: ev.name, type: ev.type || 'salam', createdat: new Date(), updatedat: new Date() } },
-                        { upsert: true }
-                    );
-                } catch (err) {
-                    // Ignore duplicate key or parallel insert errors
-                }
+        if (payload.attendees.length > 0) {
+            const checkInTime = new Date(start_at);
+            const bulkOps = payload.attendees.map(userId => {
+                const attObj = attendance.find(a => (typeof a === 'object' ? a.userId === userId : false));
+                const status = attObj && attObj.status ? attObj.status : 'present';
+
+                return {
+                    updateOne: {
+                        filter: {
+                            tenantId: new mongoose.Types.ObjectId(tenantId),
+                            user: new mongoose.Types.ObjectId(userId),
+                            occasion: occDoc._id
+                        },
+                        update: {
+                            $set: {
+                                checkedInAt: checkInTime,
+                                status,
+                                updatedAt: checkInTime
+                            },
+                            $setOnInsert: {
+                                createdAt: checkInTime
+                            }
+                        },
+                        upsert: true
+                    }
+                };
+            });
+            if (bulkOps.length > 0) {
+                await attendanceClient.bulkWrite(bulkOps, opts);
             }
         }
-    }
 
-    // Handle Bulk Attendance immediately
-    if (payload.attendees.length > 0) {
-        const now = new Date(startDateOnly);
-        const bulkOps = payload.attendees.map(userId => {
-            // Find status if provided, else default to 'present'
-            const attObj = attendance.find(a => (typeof a === 'object' ? a.userId === userId : false));
-            const status = attObj && attObj.status ? attObj.status : 'present';
-            
-            return {
-                updateOne: {
-                    filter: {
-                        tenantId: new mongoose.Types.ObjectId(tenantId),
-                        user: new mongoose.Types.ObjectId(userId),
-                        occasion: newOccasion._id
-                    },
-                    update: {
-                        $set: {
-                            checkedInAt: now,
-                            status: status,
-                            updatedAt: now
-                        },
-                        $setOnInsert: {
-                            createdAt: now
-                        }
-                    },
-                    upsert: true
-                }
-            };
-        });
-        if (bulkOps.length > 0) {
-            await attendanceClient.bulkWrite(bulkOps);
-        }
-    }
+        return occDoc;
+    });
+
+    await upsertEventKalams(events);
 
     // Explicitly bypass scheduleOccasionJobs and FCM broadcast
     emitOccasionCreated(newOccasion);
     
     // Invalidate caches
-    invalidateTenantStats(tenantId);
+    await invalidateTenantStats(tenantId);
 
     return newOccasion;
 };
@@ -469,11 +426,19 @@ exports.updateOccasion = async (caller, id, updateData) => {
 
 
     if (Array.isArray(updateData.attendance)) {
+        if (
+            occasion.geoRestrictionEnabled &&
+            occasion.latitude != null &&
+            occasion.longitude != null &&
+            !isAtLeast(caller.role, 'superadmin')
+        ) {
+            throw new AppError('Only Super Admin or Root Admin can bypass geo-restricted attendance verification.', 403);
+        }
         if (updateData.attendance.length > 0) {
             const now = new Date();
             const bulkOps = updateData.attendance.map(attendee => ({
                 updateOne: {
-                    filter: { tenantId: caller.tenantId, user: attendee.userId, occasion: id },
+                    filter: { tenantId: occasion.tenantId, user: attendee.userId, occasion: id },
                     update: { $set: { checkedInAt: now, status: attendee.status, updatedAt: now } },
                     upsert: true
                 }
@@ -482,7 +447,7 @@ exports.updateOccasion = async (caller, id, updateData) => {
             await attendanceClient.bulkWrite(bulkOps);
             
             const updatedRecords = await attendanceClient.find({
-                tenantId: caller.tenantId,
+                tenantId: occasion.tenantId,
                 occasion: id,
                 user: { $in: updateData.attendance.map(a => a.userId) }
             });
@@ -517,7 +482,7 @@ exports.updateOccasion = async (caller, id, updateData) => {
 
     if (updateData.locationId) {
         const SavedLocation = require('../models/savedLocation');
-        const loc = await SavedLocation.findOne({ _id: updateData.locationId, tenantId: caller.tenantId });
+        const loc = await SavedLocation.findOne({ _id: updateData.locationId, tenantId: occasion.tenantId });
         if (loc) {
             occasion.locationName = loc.name;
             occasion.location = loc.name;
@@ -570,6 +535,188 @@ exports.endOccasion = async (tenantId, id) => {
     return updatedDoc;
 };
 
+async function resolveAllowedAttendanceUsers(caller) {
+    const allowed = new Set([caller._id.toString()]);
+    if (isAtLeast(caller.role, 'admin')) {
+        return { allowed, unrestricted: true };
+    }
+    if (caller.role !== 'groupadmin') {
+        return { allowed, unrestricted: false };
+    }
+
+    const groupQueryOr = [{ admin: caller._id.toString() }];
+    if (caller.groupId) groupQueryOr.push({ _id: caller.groupId });
+
+    const userQueryOr = [];
+    if (caller.groupId) userQueryOr.push({ groupId: caller.groupId });
+    if (caller.belongsto) userQueryOr.push({ belongsto: caller.belongsto });
+
+    const [ownedGroups, scopedUsers] = await Promise.all([
+        groupClient.find(
+            caller.tenantId ? { tenantId: caller.tenantId, $or: groupQueryOr } : { $or: groupQueryOr },
+            { admin: 1, members: 1 }
+        ).lean(),
+        userQueryOr.length
+            ? userClient.find(
+                  caller.tenantId ? { tenantId: caller.tenantId, $or: userQueryOr } : { $or: userQueryOr },
+                  { _id: 1 }
+              ).lean()
+            : [],
+    ]);
+
+    for (const g of ownedGroups) {
+        if (g.admin) allowed.add(String(g.admin));
+        if (Array.isArray(g.members)) {
+            for (const memberId of g.members) {
+                if (memberId) allowed.add(String(memberId));
+            }
+        }
+    }
+    for (const u of scopedUsers) {
+        allowed.add(String(u._id));
+    }
+
+    return { allowed, unrestricted: false };
+}
+
+function pickCallerRawLocation(updateData, scopedAttendance) {
+    if (updateData.callerLocation && updateData.callerLocation.latitude != null) {
+        return updateData.callerLocation;
+    }
+    const presentEntry = scopedAttendance.find((a) => a.status === 'present' && a.location && a.location.latitude != null);
+    if (presentEntry) return presentEntry.location;
+    const anyEntry = scopedAttendance.find((a) => a.location && a.location.latitude != null);
+    return anyEntry ? anyEntry.location : null;
+}
+
+function buildGeoFields(loc, distance, { verifiedBy = null, verificationMethod = 'device_gps' } = {}) {
+    return {
+        attendanceLatitude: loc.latitude,
+        attendanceLongitude: loc.longitude,
+        distanceFromOccasion: distance,
+        geoValidated: true,
+        locationVerificationTimestamp: loc.timestamp ? new Date(loc.timestamp) : new Date(),
+        ...(verifiedBy ? { verifiedBy } : { verifiedBy: null }),
+        verificationMethod,
+    };
+}
+
+function verifyGeoCandidate(occasion, rawLoc) {
+    const sampleCheck = validateLocationSample(rawLoc, {
+        nowMs: Date.now(),
+        maxAgeMs: presenceService.PRESENCE_MAX_AGE_MS,
+    });
+    if (!sampleCheck.ok) return sampleCheck;
+
+    const fence = evaluateGeofence(occasion, sampleCheck.location);
+    if (!fence.ok) return fence;
+
+    return { ok: true, location: sampleCheck.location, distance: fence.distance };
+}
+
+exports.reportPresence = async (caller, tenantId, locationBody) => {
+    if (!caller || !caller._id) {
+        throw new AppError('Authentication required.', 401);
+    }
+    if (!tenantId) {
+        return { success: true, recorded: false, reason: 'NO_TENANT_SCOPE' };
+    }
+
+    const payload = await presenceService.recordPresence(
+        tenantId,
+        caller._id.toString(),
+        locationBody,
+        { allowMockedRecord: true }
+    );
+
+    return {
+        success: true,
+        recorded: true,
+        status: payload.mocked ? 'mocked' : 'active',
+        timestamp: payload.timestamp,
+    };
+};
+
+exports.getPresenceStatus = async (caller, id) => {
+    const query = caller.tenantId ? { _id: id, tenantId: caller.tenantId } : { _id: id };
+    const occasion = await occasionClient.findOne(
+        query,
+        '_id tenantId geoRestrictionEnabled latitude longitude geofenceRadius'
+    ).lean();
+    if (!occasion) {
+        throw new AppError('Occasion not found', 404);
+    }
+
+    const geoRestrictionEnabled = Boolean(
+        occasion.geoRestrictionEnabled &&
+        occasion.latitude != null &&
+        occasion.longitude != null
+    );
+    const isGeoExempt = isAtLeast(caller.role, 'superadmin');
+
+    const { allowed, unrestricted } = await resolveAllowedAttendanceUsers(caller);
+    let targetIds = [...allowed];
+    if (unrestricted) {
+        const tenantUsers = await userClient.find(
+            occasion.tenantId ? { tenantId: occasion.tenantId } : {},
+            { _id: 1 }
+        ).lean();
+        targetIds = tenantUsers.map((u) => String(u._id));
+    }
+
+    const presenceMap = geoRestrictionEnabled
+        ? await presenceService.getUserLocations(occasion.tenantId, targetIds)
+        : new Map();
+
+    const baseRadius = Number(occasion.geofenceRadius) > 0 ? Number(occasion.geofenceRadius) : 150;
+    const statuses = {};
+
+    for (const uid of targetIds) {
+        if (!geoRestrictionEnabled) {
+            statuses[uid] = { state: 'not_required' };
+            continue;
+        }
+        const ping = presenceMap.get(uid);
+        if (!ping) {
+            statuses[uid] = { state: 'unverified', maxDistance: baseRadius };
+            continue;
+        }
+        if (ping.mocked) {
+            statuses[uid] = {
+                state: 'mocked',
+                reason: 'MOCK_LOCATION',
+                updatedAt: ping.recordedAt || ping.timestamp || null,
+            };
+            continue;
+        }
+        const check = verifyGeoCandidate(occasion, ping);
+        if (check.ok) {
+            statuses[uid] = {
+                state: 'verified',
+                distance: check.distance,
+                maxDistance: baseRadius,
+                updatedAt: ping.recordedAt || ping.timestamp || null,
+            };
+        } else {
+            statuses[uid] = {
+                state: 'outside',
+                reason: check.reason,
+                distance: check.distance ?? null,
+                maxDistance: baseRadius,
+                message: check.message,
+                updatedAt: ping.recordedAt || ping.timestamp || null,
+            };
+        }
+    }
+
+    return {
+        success: true,
+        geoRestrictionEnabled,
+        isGeoExempt,
+        statuses,
+    };
+};
+
 exports.updateAttendance = async (caller, id, updateData) => {
     const query = caller.tenantId ? { _id: id, tenantId: caller.tenantId } : { _id: id };
     const occasion = await occasionClient.findOne(query);
@@ -578,130 +725,283 @@ exports.updateAttendance = async (caller, id, updateData) => {
     }
 
     const hasStartedByTime = occasion.start_at && new Date(occasion.start_at) <= new Date();
-    
+
     if (occasion.status !== 'started' && !hasStartedByTime) {
         throw new AppError('Attendance can only be marked for active events.', 400);
     }
-    
-    if (occasion.status === 'pending' && hasStartedByTime) {
-        occasion.status = 'started';
-    }
 
+    const now = new Date();
+    const shouldFlipStarted = occasion.status === 'pending' && hasStartedByTime;
+    const accepted = [];
+    const rejected = [];
+    const acceptedAttendance = [];
 
     if (Array.isArray(updateData.attendance)) {
-        let allowedUserIds = new Set();
-
-        if (isAtLeast(caller.role, 'admin')) {
-            updateData.attendance.forEach(a => allowedUserIds.add(a.userId));
-        } else if (caller.role === 'groupadmin') {
-            allowedUserIds.add(caller._id.toString());
-            if (caller.belongsto) {
-                const groupMembers = await userClient.find(
-                    { belongsto: caller.belongsto, tenantId: caller.tenantId },
-                    { _id: 1 }
-                ).lean();
-                groupMembers.forEach(m => allowedUserIds.add(m._id.toString()));
-            }
-        } else {
-            allowedUserIds.add(caller._id.toString());
-        }
-
-        const scopedAttendance = updateData.attendance.filter(
-            a => allowedUserIds.has(a.userId?.toString())
+        const requested = updateData.attendance.filter(
+            (a) => a && a.userId && mongoose.Types.ObjectId.isValid(String(a.userId))
         );
+
+        const { allowed, unrestricted } = await resolveAllowedAttendanceUsers(caller);
+        const scopedAttendance = [];
+        const unauthorizedItems = [];
+
+        for (const item of requested) {
+            const uid = String(item.userId);
+            if (unrestricted || allowed.has(uid)) {
+                scopedAttendance.push({ ...item, userId: uid });
+            } else {
+                unauthorizedItems.push({ ...item, userId: uid });
+            }
+        }
 
         if (scopedAttendance.length === 0 && updateData.attendance.length > 0) {
             throw new AppError('You do not have permission to mark attendance for the specified users.', 403);
         }
 
-        // Perform bulk write for attendance
-        if (scopedAttendance.length > 0) {
-            const now = new Date();
-            const bulkOps = [];
-            const requiresGeoValidation = occasion.geoRestrictionEnabled && !isAtLeast(caller.role, 'superadmin');
+        const callerId = caller._id.toString();
+        const presentItems = scopedAttendance.filter((a) => a.status === 'present');
+        const requiresGeoValidation = Boolean(
+            occasion.geoRestrictionEnabled &&
+            occasion.latitude != null &&
+            occasion.longitude != null &&
+            !isAtLeast(caller.role, 'superadmin')
+        );
 
-            for (const attendee of scopedAttendance) {
-                const updateFields = { checkedInAt: now, status: attendee.status, updatedAt: now };
+        let callerGeo = null;
+        if (presentItems.length > 0 && requiresGeoValidation) {
+            const rawCallerLoc = pickCallerRawLocation(updateData, scopedAttendance);
+            const callerSample = validateLocationSample(rawCallerLoc, { nowMs: now.getTime(), maxAgeMs: 5 * 60 * 1000 });
+            if (!callerSample.ok) {
+                throw new AppError(callerSample.message, callerSample.statusCode);
+            }
+            const callerFence = evaluateGeofence(occasion, callerSample.location);
+            if (!callerFence.ok) {
+                throw new AppError(`You are ${callerFence.message.charAt(0).toLowerCase()}${callerFence.message.slice(1)}`, callerFence.statusCode);
+            }
+            callerGeo = { location: callerSample.location, distance: callerFence.distance };
+            // Record verified caller presence in Redis so subsequent team views see it
+            await presenceService.recordPresence(occasion.tenantId, callerId, callerGeo.location).catch(() => {});
+        }
 
-                if (attendee.status === 'present' && requiresGeoValidation) {
-                    const loc = attendee.location;
-                    if (!loc || loc.latitude == null || loc.longitude == null) {
-                        throw new AppError('Location is required to mark attendance for this event.', 400);
-                    }
-                    if (loc.mocked) {
-                        throw new AppError('Mock location detected. Attendance denied.', 403);
-                    }
-                    
-                    // Prevent replay attacks / stale locations (older than 5 minutes)
-                    if (loc.timestamp && (now.getTime() - loc.timestamp > 5 * 60 * 1000)) {
-                        throw new AppError('Location data is too old. Please try again.', 400);
-                    }
+        const allIds = [...new Set(scopedAttendance.map((a) => a.userId))];
+        const presentIds = presentItems.map((a) => a.userId);
+        const [existingRows, userDocs, presenceMap] = await Promise.all([
+            allIds.length
+                ? attendanceClient.find({ tenantId: occasion.tenantId, occasion: id, user: { $in: allIds } }).lean()
+                : [],
+            allIds.length
+                ? userClient.find({ _id: { $in: allIds } }, { _id: 1, fullname: 1 }).lean()
+                : [],
+            requiresGeoValidation && presentIds.length
+                ? presenceService.getUserLocations(occasion.tenantId, presentIds)
+                : new Map(),
+        ]);
 
-                    const distance = getDistanceInMeters(
-                        occasion.latitude,
-                        occasion.longitude,
-                        loc.latitude,
-                        loc.longitude
-                    );
+        const existingMap = new Map(existingRows.map((r) => [String(r.user), r]));
+        const existingOccasionAttendeeSet = new Set((occasion.attendees || []).map((uid) => String(uid)));
+        const nameMap = new Map(userDocs.map((u) => [String(u._id), u.fullname || 'Member']));
+        const hasSeparateCallerLocation = Boolean(updateData.callerLocation && updateData.callerLocation.latitude != null);
+        const bulkOps = [];
 
-                    if (distance === null || distance > (occasion.geofenceRadius || 150)) {
-                        throw new AppError(`You are outside the allowed attendance area. Distance: ${Math.round(distance)}m (Max: ${occasion.geofenceRadius || 150}m).`, 403);
-                    }
+        for (const item of unauthorizedItems) {
+            rejected.push({
+                userId: item.userId,
+                fullname: 'Member',
+                requestedStatus: item.status,
+                status: 'absent',
+                reason: 'FORBIDDEN',
+                message: 'Outside your group permission scope.',
+            });
+        }
 
-                    updateFields.attendanceLatitude = loc.latitude;
-                    updateFields.attendanceLongitude = loc.longitude;
-                    updateFields.distanceFromOccasion = distance;
-                    updateFields.geoValidated = true;
-                    updateFields.locationVerificationTimestamp = loc.timestamp ? new Date(loc.timestamp) : now;
-                }
+        for (const attendee of scopedAttendance) {
+            const targetId = attendee.userId;
+            const fullname = nameMap.get(targetId) || 'Member';
+            const existingRow = existingMap.get(targetId);
+            const currentStatus = existingRow
+                ? existingRow.status
+                : existingOccasionAttendeeSet.has(targetId)
+                    ? 'present'
+                    : 'absent';
 
+            if (attendee.status !== 'present' || !requiresGeoValidation) {
                 bulkOps.push({
                     updateOne: {
-                        filter: { tenantId: occasion.tenantId, user: attendee.userId, occasion: id },
-                        update: { $set: updateFields },
-                        upsert: true
-                    }
+                        filter: { tenantId: occasion.tenantId, user: targetId, occasion: id },
+                        update: {
+                            $set: {
+                                checkedInAt: attendee.status === 'present' ? now : null,
+                                status: attendee.status,
+                                updatedAt: now,
+                                verificationMethod: isAtLeast(caller.role, 'superadmin') && attendee.status === 'present'
+                                    ? 'admin_override'
+                                    : 'manual',
+                                verifiedBy: caller._id,
+                            },
+                        },
+                        upsert: true,
+                    },
                 });
+                acceptedAttendance.push({ userId: targetId, status: attendee.status });
+                accepted.push({ userId: targetId, fullname, status: attendee.status });
+                continue;
             }
 
+            // Preserve already-present rows (e.g. super/rootadmin override or earlier on-site check-in)
+            // so saving for self or other members never falsely clears/rejects already checked-in users.
+            if (currentStatus === 'present' && targetId !== callerId) {
+                acceptedAttendance.push({ userId: targetId, status: 'present' });
+                accepted.push({ userId: targetId, fullname, status: 'present', verificationMethod: existingRow?.verificationMethod || 'device_gps' });
+                continue;
+            }
+
+            // Strict Per-Member Geo Verification (applies to admin, groupadmin, member):
+            // 1. Caller marking self -> verified directly via live callerGeo.
+            // 2. Marking another member 'present' -> requires a verified in-geofence coordinate sample
+            //    from that member's own device (Redis presence ping) or explicit per-member location.
+            // 3. Any member who has not verified/granted location, has mock GPS, or is outside radius
+            //    is AUTO-REJECTED and remains absent.
+            let verifiedGeo = null;
+            const verificationMethod = 'device_gps';
+            let verifiedBy = null;
+
+            if (targetId === callerId) {
+                verifiedGeo = callerGeo;
+            } else {
+                const memberPing = presenceMap.get(targetId);
+                const explicitMemberLoc = (hasSeparateCallerLocation && attendee.location && attendee.location.latitude != null)
+                    ? attendee.location
+                    : null;
+                const candidateLoc = memberPing || explicitMemberLoc;
+
+                if (!candidateLoc) {
+                    rejected.push({
+                        userId: targetId,
+                        fullname,
+                        requestedStatus: 'present',
+                        status: currentStatus,
+                        reason: 'LOCATION_NOT_VERIFIED',
+                        distance: null,
+                        maxDistance: occasion.geofenceRadius || 150,
+                        message: 'Member has not enabled or verified their live location at the venue.',
+                    });
+                    continue;
+                }
+
+                const check = verifyGeoCandidate(occasion, candidateLoc);
+                if (!check.ok) {
+                    rejected.push({
+                        userId: targetId,
+                        fullname,
+                        requestedStatus: 'present',
+                        status: currentStatus,
+                        reason: check.reason,
+                        distance: check.distance ?? null,
+                        maxDistance: check.maxDistance ?? (occasion.geofenceRadius || 150),
+                        message: check.message,
+                    });
+                    continue;
+                }
+                verifiedGeo = check;
+                verifiedBy = caller._id;
+            }
+
+            const geoFields = buildGeoFields(verifiedGeo.location, verifiedGeo.distance, {
+                verifiedBy,
+                verificationMethod,
+            });
+
+            bulkOps.push({
+                updateOne: {
+                    filter: { tenantId: occasion.tenantId, user: targetId, occasion: id },
+                    update: {
+                        $set: {
+                            checkedInAt: now,
+                            status: 'present',
+                            updatedAt: now,
+                            ...geoFields,
+                        },
+                    },
+                    upsert: true,
+                },
+            });
+            acceptedAttendance.push({ userId: targetId, status: 'present' });
+            accepted.push({ userId: targetId, fullname, status: 'present', verificationMethod });
+        }
+
+        if (bulkOps.length > 0) {
             await attendanceClient.bulkWrite(bulkOps);
-            
+
             const updatedRecords = await attendanceClient.find({
                 tenantId: occasion.tenantId,
                 occasion: id,
-                user: { $in: scopedAttendance.map(a => a.userId) }
+                user: { $in: acceptedAttendance.map((a) => a.userId) },
             });
-            updatedRecords.forEach(rec => emitAttendanceUpdated(rec));
+            updatedRecords.forEach((rec) => emitAttendanceUpdated(rec));
         }
-
-        occasion.attendees = _mergeAttendees(occasion.attendees, scopedAttendance);
     }
 
+    // Atomic MongoDB update for occasion.attendees + optional ratings + status flip
+    const presentIdsToAdd = acceptedAttendance
+        .filter((a) => a.status === 'present')
+        .map((a) => new mongoose.Types.ObjectId(a.userId));
+    const nonPresentIdsToRemove = acceptedAttendance
+        .filter((a) => a.status !== 'present')
+        .map((a) => new mongoose.Types.ObjectId(a.userId));
+
+    const setFields = {};
+    if (shouldFlipStarted) {
+        setFields.status = 'started';
+    }
     if (Array.isArray(updateData.events)) {
-        // Non-admin: restrict rating merge to caller's own ratings only
-        occasion.events = _mergeEventRatings(occasion.events, updateData.events, caller._id.toString());
+        setFields.events = _mergeEventRatings(occasion.events, updateData.events, caller._id.toString());
     }
 
-    occasion.updatedat = new Date();
-    const updatedDoc = await occasion.save();
-    
-    // Invalidate caches
-    invalidateTenantStats(caller.tenantId);
+    let updatedDoc = occasion;
+    const hasSet = Object.keys(setFields).length > 0;
+    if (hasSet || presentIdsToAdd.length > 0) {
+        setFields.updatedat = now;
+        const updateDoc = { $set: setFields };
+        if (presentIdsToAdd.length > 0) {
+            updateDoc.$addToSet = { attendees: { $each: presentIdsToAdd } };
+        }
+        updatedDoc = await occasionClient.findOneAndUpdate(query, updateDoc, { new: true });
+    }
 
-    emitOccasionUpdated(updatedDoc);
+    if (nonPresentIdsToRemove.length > 0) {
+        updatedDoc = await occasionClient.findOneAndUpdate(
+            query,
+            {
+                $set: { updatedat: now },
+                $pull: { attendees: { $in: nonPresentIdsToRemove } },
+            },
+            { new: true }
+        );
+    }
 
-    return updatedDoc;
+    if (acceptedAttendance.length > 0 || hasSet) {
+        await invalidateTenantStats(occasion.tenantId);
+        emitOccasionUpdated(updatedDoc);
+    }
+
+    return {
+        occasion: updatedDoc,
+        attendanceResult: { accepted, rejected },
+    };
 };
 
 exports.deleteOccasion = async (tenantId, id) => {
-    const query = tenantQuery(tenantId, { _id: id });
-    const result = await occasionClient.deleteOne(query);
-    if (result.deletedCount === 0) {
-        throw new AppError("Occasion not found.", 404);
-    }
-    
-    await attendanceClient.deleteMany(tenantQuery(tenantId, { occasion: id }));
-    
+    await withTransaction(async (session) => {
+        const opts = sessionOpts(session);
+        const query = tenantQuery(tenantId, { _id: id });
+        const result = await occasionClient.deleteOne(query, opts);
+        if (result.deletedCount === 0) {
+            throw new AppError("Occasion not found.", 404);
+        }
+
+        await attendanceClient.deleteMany(tenantQuery(tenantId, { occasion: id }), opts);
+    });
+
     // Cancel any scheduled background jobs
     await cancelOccasionJobs(id);
     
@@ -749,16 +1049,18 @@ exports.uploadImage = async (caller, id, fileBuffer) => {
 
 exports.fetchAll = async (tenantId) => {
     const query = tenantQuery(tenantId);
-    return await occasionClient.find(query);
+    return await occasionClient.find(query).sort({ start_at: -1 }).lean();
 };
 
 exports.fetchPaginated = async (tenantId, page, limit) => {
-    const skip = (page - 1) * limit;
+    const safePage = Math.max(1, Number(page) || 1);
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 15), 100);
+    const skip = (safePage - 1) * safeLimit;
     const query = tenantQuery(tenantId);
 
     const [total, occasions] = await Promise.all([
         occasionClient.countDocuments(query),
-        occasionClient.find(query).sort({ start_at: -1, _id: -1 }).skip(skip).limit(limit)
+        occasionClient.find(query).sort({ start_at: -1, _id: -1 }).skip(skip).limit(safeLimit)
     ]);
 
     const hasNextPage = total > skip + occasions.length;
@@ -767,8 +1069,8 @@ exports.fetchPaginated = async (tenantId, page, limit) => {
         data: occasions,
         metadata: {
             total,
-            page,
-            limit,
+            page: safePage,
+            limit: safeLimit,
             hasNextPage
         }
     };
@@ -798,38 +1100,29 @@ exports.fetchByStatus = async (tenantId, statusRaw) => {
 };
 
 exports.fetchByDate = async (tenantId, date) => {
-    const start = new Date(date);
-    if (isNaN(start.getTime())) return [];
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(start);
-    end.setDate(end.getDate() + 1);
+    const tz = await getTenantTimezone(tenantId);
+    const range = getDayRangeInTimezone(date, tz);
+    if (!range) return [];
 
-    const query = tenantQuery(tenantId, { start_at: { $gte: start, $lt: end } });
-        
+    const query = tenantQuery(tenantId, { start_at: { $gte: range.start, $lt: range.end } });
     return await occasionClient.find(query);
 };
 
 exports.fetchByMonth = async (tenantId, monthString) => {
-    const start_at = new Date(monthString);
-    if (isNaN(start_at.getTime())) return [];
-    
-    const start = new Date(start_at.getFullYear(), start_at.getMonth(), 1);
-    const end = new Date(start_at.getFullYear(), start_at.getMonth() + 1, 1);
-    
-    const query = tenantQuery(tenantId, { start_at: { $gte: start, $lt: end } });
-        
+    const tz = await getTenantTimezone(tenantId);
+    const range = getMonthRangeInTimezone(monthString, tz);
+    if (!range) return [];
+
+    const query = tenantQuery(tenantId, { start_at: { $gte: range.start, $lt: range.end } });
     return await occasionClient.find(query);
 };
 
 exports.fetchByYear = async (tenantId, yearString) => {
-    const year = parseInt(yearString, 10);
-    if (isNaN(year)) return [];
-    
-    const start = new Date(year, 0, 1);
-    const end = new Date(year + 1, 0, 1);
-    
-    const query = tenantQuery(tenantId, { start_at: { $gte: start, $lt: end } });
-        
+    const tz = await getTenantTimezone(tenantId);
+    const range = getYearRangeInTimezone(yearString, tz);
+    if (!range) return [];
+
+    const query = tenantQuery(tenantId, { start_at: { $gte: range.start, $lt: range.end } });
     return await occasionClient.find(query);
 };
 

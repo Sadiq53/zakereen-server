@@ -1,97 +1,165 @@
 const AnnouncementGroup = require('../models/announcementGroup');
 const AnnouncementMessage = require('../models/announcementMessage');
-const { emitNewAnnouncement, emitAnnouncementReaction } = require('../utils/socketEmit');
+const User = require('../models/users');
+const Tenant = require('../models/tenant');
+const {
+    emitNewAnnouncement,
+    emitAnnouncementReaction,
+    emitAnnouncementPollUpdate,
+    emitAnnouncementGroupUpdated,
+    emitAnnouncementMessageEdited,
+    emitAnnouncementMessageDeleted,
+    emitAnnouncementMessagePinned,
+    emitAnnouncementMessageUnpinned,
+} = require('../utils/socketEmit');
 const mongoose = require('mongoose');
 const AppError = require('../utils/AppError');
 
+const MAX_RESOLVED_MEMBERS = 500;
+
+/** Returns true when the announcement service is enabled for the user's tenant. */
+async function isAnnouncementEnabled(user) {
+    if (!user.tenantId) return true; // rootadmin (no tenant) always has access
+    const tenant = await Tenant.findById(user.tenantId).select('settings').lean();
+    return tenant?.settings?.announcementEnabled !== false;
+}
+
+const sameId = (a, b) => Boolean(a && b && String(a) === String(b));
+const listIncludesId = (arr, id) => Array.isArray(arr) && arr.some((item) => sameId(item, id));
+
 class AnnouncementService {
-    
+    /**
+     * Centralized multi-tenant group authorization guard.
+     * Modes:
+     *   - 'read'   : group is visible to the user (global, own tenant, or member of custom group)
+     *   - 'write'  : 'read' + user may post/pin messages in this group
+     *   - 'manage' : 'read' + rootadmin globally or superadmin for their own tenant's non-global groups
+     */
+    async _assertGroupAccess(groupId, user, mode = 'read') {
+        if (!mongoose.Types.ObjectId.isValid(groupId)) {
+            throw new AppError('Invalid group ID', 400);
+        }
+
+        const group = await AnnouncementGroup.findById(groupId);
+        if (!group) throw new AppError('Group not found', 404);
+
+        const isRoot = user.role === 'rootadmin';
+        let canRead = isRoot;
+
+        if (!canRead) {
+            if (group.type === 'global_jamiat') {
+                canRead = true;
+            } else if (group.type === 'tenant_jamaat') {
+                canRead = sameId(group.tenantId, user.tenantId);
+            } else if (group.type === 'custom') {
+                canRead = listIncludesId(group.members, user._id) || listIncludesId(group.admins, user._id);
+            }
+        }
+
+        if (!canRead) {
+            throw new AppError('Unauthorized access to this announcement group', 403);
+        }
+
+        if (mode === 'write') {
+            if (!this.canSendMessage(group, user)) {
+                throw new AppError('You do not have permission to perform this action in this group', 403);
+            }
+        } else if (mode === 'manage') {
+            const isTenantSuperAdmin = user.role === 'superadmin'
+                && group.type !== 'global_jamiat'
+                && sameId(group.tenantId, user.tenantId);
+            if (!isRoot && !isTenantSuperAdmin) {
+                throw new AppError('Only authorized admins for this Jamaat can manage this group', 403);
+            }
+        }
+
+        return group;
+    }
+
+    /**
+     * Checks if a user has permission to send/pin messages within a group
+     * (assumes read access has already been verified).
+     */
+    canSendMessage(group, user) {
+        if (user.role === 'rootadmin') return true;
+        if (user.role === 'superadmin' && group.type !== 'global_jamiat' && sameId(group.tenantId, user.tenantId)) {
+            return true;
+        }
+        if (listIncludesId(group.admins, user._id)) return true;
+        if (!group.isReadOnly) return true;
+        if (listIncludesId(group.allowedSenders, user._id)) return true;
+        return false;
+    }
+
     /**
      * Resolves all groups a user has access to.
-     * Includes Global Jamiat, their Tenant Jamaat, and Custom groups.
      */
     async getUserGroups(user) {
-        const query = {
-            $or: [
-                { type: 'global_jamiat' }, // Everyone sees global jamiat
-                { type: 'tenant_jamaat', tenantId: user.tenantId }, // User's specific jamaat
-                { type: 'custom', members: user._id } // Custom groups they are part of
-            ]
-        };
+        if (!(await isAnnouncementEnabled(user))) {
+            return [];
+        }
 
-        const groups = await AnnouncementGroup.find(query)
+        const orClauses = [
+            { type: 'global_jamiat' },
+            { type: 'custom', members: user._id },
+        ];
+        if (user.tenantId) {
+            orClauses.push({ type: 'tenant_jamaat', tenantId: user.tenantId });
+        }
+
+        return await AnnouncementGroup.find({ $or: orClauses })
             .populate({
                 path: 'pinnedMessage.messageId',
-                populate: { path: 'senderId', select: 'fullname profileImage' }
+                populate: { path: 'senderId', select: 'fullname profileImage' },
             })
             .populate('pinnedMessage.pinnedBy', 'fullname profileImage')
             .sort({ createdAt: -1 })
             .lean();
-        return groups;
     }
 
     /**
      * Fetch paginated messages for a group.
-     * Validates if the user has access to the group first.
      */
     async getGroupMessages(groupId, user, page = 1, limit = 50) {
-        const group = await AnnouncementGroup.findById(groupId);
-        if (!group) throw new AppError('Group not found', 404);
-
-        // Permission check
-        if (group.type === 'tenant_jamaat') {
-            if (!group.tenantId || group.tenantId.toString() !== user.tenantId?.toString()) {
-                throw new AppError('Unauthorized access to this Jamaat group', 403);
-            }
-        }
-        if (group.type === 'custom' && !group.members.includes(user._id)) {
-            throw new AppError('You are not a member of this custom group', 403);
+        if (!(await isAnnouncementEnabled(user))) {
+            throw new AppError('Announcement service is currently disabled for your Jamaat.', 503);
         }
 
-        const skip = (page - 1) * limit;
-        const messages = await AnnouncementMessage.find({
-                groupId,
-                deletedFor: { $nin: [user._id] } // Exclude messages the user has deleted for themselves
-            })
+        await this._assertGroupAccess(groupId, user, 'read');
+
+        const safeLimit = Math.min(Math.max(1, Number(limit) || 50), 100);
+        const safePage = Math.max(1, Number(page) || 1);
+        const skip = (safePage - 1) * safeLimit;
+
+        return await AnnouncementMessage.find({
+            groupId,
+            deletedFor: { $nin: [user._id] },
+        })
             .sort({ createdAt: -1 })
             .skip(skip)
-            .limit(limit)
+            .limit(safeLimit)
             .populate('senderId', 'fullname profileImage role title belongsto')
             .populate('reactions.users', 'fullname profileImage')
             .populate('poll.options.users', 'fullname profileImage')
             .lean();
-
-        return messages;
-    }
-
-    /**
-     * Checks if a user has permission to send a message.
-     */
-    canSendMessage(group, user) {
-        if (['rootadmin', 'superadmin'].includes(user.role)) return true;
-        if (group.admins.includes(user._id)) return true;
-        if (!group.isReadOnly) return true;
-        if (group.allowedSenders.includes(user._id)) return true;
-        return false;
     }
 
     /**
      * Posts a new message to a group.
      */
     async postMessage(groupId, user, content, media = [], poll = null) {
-        const group = await AnnouncementGroup.findById(groupId);
-        if (!group) throw new AppError('Group not found', 404);
-
-        if (!this.canSendMessage(group, user)) {
-            throw new AppError('You do not have permission to send messages in this group', 403);
+        if (!(await isAnnouncementEnabled(user))) {
+            throw new AppError('Announcement service is currently disabled for your Jamaat.', 503);
         }
+
+        await this._assertGroupAccess(groupId, user, 'write');
 
         const newMessage = new AnnouncementMessage({
             groupId,
             senderId: user._id,
             content,
             media,
-            poll
+            poll,
         });
 
         await newMessage.save();
@@ -101,9 +169,7 @@ class AnnouncementService {
             .populate('poll.options.users', 'fullname profileImage')
             .lean();
 
-        // Emit via Socket.io
         emitNewAnnouncement(groupId, populatedMessage);
-
         return populatedMessage;
     }
 
@@ -111,32 +177,38 @@ class AnnouncementService {
      * Toggles an emoji reaction on a message.
      */
     async toggleReaction(groupId, messageId, user, emoji) {
+        if (!(await isAnnouncementEnabled(user))) {
+            throw new AppError('Announcement service is currently disabled for your Jamaat.', 503);
+        }
+        await this._assertGroupAccess(groupId, user, 'read');
+
         const message = await AnnouncementMessage.findById(messageId);
         if (!message) throw new AppError('Message not found', 404);
-
-        // 1. Check if the user already reacted with this exact emoji
-        const existingReactionIndex = message.reactions.findIndex(r => r.emoji === emoji);
-        let userHasThisEmoji = false;
-        
-        if (existingReactionIndex > -1) {
-            userHasThisEmoji = message.reactions[existingReactionIndex].users.includes(user._id);
+        if (!sameId(message.groupId, groupId)) {
+            throw new AppError('Message does not belong to this group', 400);
+        }
+        if (message.isDeleted) {
+            throw new AppError('Cannot react to a deleted message', 400);
         }
 
-        // 2. Remove the user from ALL reactions on this message
-        message.reactions.forEach(reaction => {
-            const userIndex = reaction.users.indexOf(user._id);
+        const existingReactionIndex = message.reactions.findIndex((r) => r.emoji === emoji);
+        let userHasThisEmoji = false;
+
+        if (existingReactionIndex > -1) {
+            userHasThisEmoji = listIncludesId(message.reactions[existingReactionIndex].users, user._id);
+        }
+
+        message.reactions.forEach((reaction) => {
+            const userIndex = reaction.users.findIndex((u) => sameId(u, user._id));
             if (userIndex > -1) {
                 reaction.users.splice(userIndex, 1);
             }
         });
 
-        // 3. Clean up any empty reactions
-        message.reactions = message.reactions.filter(r => r.users.length > 0);
+        message.reactions = message.reactions.filter((r) => r.users.length > 0);
 
-        // 4. If they didn't already have this exact emoji, add it (toggling it ON)
-        // If they did have it, we just removed it in step 2 (toggling it OFF)
         if (!userHasThisEmoji) {
-            const targetReaction = message.reactions.find(r => r.emoji === emoji);
+            const targetReaction = message.reactions.find((r) => r.emoji === emoji);
             if (targetReaction) {
                 targetReaction.users.push(user._id);
             } else {
@@ -150,9 +222,7 @@ class AnnouncementService {
             .populate('reactions.users', 'fullname profileImage')
             .lean();
 
-        // Emit updated reactions via Socket.io
         emitAnnouncementReaction(groupId, messageId, populatedMessage.reactions);
-
         return populatedMessage.reactions;
     }
 
@@ -160,41 +230,43 @@ class AnnouncementService {
      * Votes on a poll inside a message.
      */
     async votePoll(groupId, messageId, user, optionIds) {
+        if (!(await isAnnouncementEnabled(user))) {
+            throw new AppError('Announcement service is currently disabled for your Jamaat.', 503);
+        }
+        await this._assertGroupAccess(groupId, user, 'read');
+
         const message = await AnnouncementMessage.findById(messageId);
         if (!message) throw new AppError('Message not found', 404);
+        if (!sameId(message.groupId, groupId)) {
+            throw new AppError('Message does not belong to this group', 400);
+        }
         if (!message.poll) throw new AppError('This message does not contain a poll', 400);
 
         const poll = message.poll;
         const userId = user._id.toString();
 
-        // If multiple answers are NOT allowed, remove user from ALL options first
         if (!poll.multipleAnswers) {
-            poll.options.forEach(opt => {
-                const index = opt.users.findIndex(u => u.toString() === userId);
+            poll.options.forEach((opt) => {
+                const index = opt.users.findIndex((u) => u.toString() === userId);
                 if (index > -1) {
                     opt.users.splice(index, 1);
                 }
             });
         }
 
-        // Iterate requested options to toggle them
-        optionIds.forEach(targetOptionId => {
-            const option = poll.options.find(o => o.id === targetOptionId);
+        optionIds.forEach((targetOptionId) => {
+            const option = poll.options.find((o) => o.id === targetOptionId);
             if (option) {
-                const userIndex = option.users.findIndex(u => u.toString() === userId);
-                
+                const userIndex = option.users.findIndex((u) => u.toString() === userId);
+
                 if (poll.multipleAnswers) {
-                    // Toggle behavior for multiple answers
                     if (userIndex > -1) {
                         option.users.splice(userIndex, 1);
                     } else {
                         option.users.push(user._id);
                     }
-                } else {
-                    // Single answer: Just push the new vote (we already removed from others above)
-                    if (userIndex === -1) {
-                        option.users.push(user._id);
-                    }
+                } else if (userIndex === -1) {
+                    option.users.push(user._id);
                 }
             }
         });
@@ -205,24 +277,59 @@ class AnnouncementService {
             .populate('poll.options.users', 'fullname profileImage')
             .lean();
 
-        // We need to emit the updated poll
-        // Let's assume emitAnnouncementPollUpdate is added to socketEmit.js
-        const { emitAnnouncementPollUpdate } = require('../utils/socketEmit');
         emitAnnouncementPollUpdate(groupId, messageId, populatedMessage.poll);
-
         return populatedMessage.poll;
     }
 
     /**
-     * Create a custom group (Admin only)
+     * Create a custom group (Super/Root Admin only).
+     * Non-rootadmins are strictly scoped to their own tenant's members and senders.
      */
-    async createCustomGroup(user, name, description, members = []) {
+    async createCustomGroup(user, name, description, members = [], allowedSenders = [], tenantMembers = []) {
         if (!['rootadmin', 'superadmin'].includes(user.role)) {
             throw new AppError('Only super/root admins can create announcement groups', 403);
         }
 
-        // Always include creator in members and admins
-        const uniqueMembers = [...new Set([...members, user._id.toString()])];
+        if (user.role !== 'rootadmin') {
+            const foreignTenant = tenantMembers.some((tid) => !sameId(tid, user.tenantId));
+            if (foreignTenant) {
+                throw new AppError('You cannot add members from other Jamaats.', 403);
+            }
+
+            const uniqueInputMembers = [...new Set(members.map(String))];
+            if (uniqueInputMembers.length > 0) {
+                const validCount = await User.countDocuments({
+                    _id: { $in: uniqueInputMembers },
+                    tenantId: user.tenantId,
+                });
+                if (validCount !== uniqueInputMembers.length) {
+                    throw new AppError('All group members must belong to your Jamaat.', 403);
+                }
+            }
+
+            const uniqueSenders = [...new Set(allowedSenders.map(String))];
+            if (uniqueSenders.length > 0) {
+                const validSenders = await User.countDocuments({
+                    _id: { $in: uniqueSenders },
+                    tenantId: user.tenantId,
+                });
+                if (validSenders !== uniqueSenders.length) {
+                    throw new AppError('All allowed senders must belong to your Jamaat.', 403);
+                }
+            }
+        }
+
+        let resolvedMembers = [...members];
+        if (tenantMembers.length > 0) {
+            const tenantUsers = await User.find(
+                { tenantId: { $in: tenantMembers } },
+                '_id'
+            ).lean();
+            const tenantUserIds = tenantUsers.map((u) => u._id.toString());
+            resolvedMembers = [...new Set([...resolvedMembers, ...tenantUserIds])];
+        }
+
+        const uniqueMembers = [...new Set([...resolvedMembers, user._id.toString()])];
 
         const newGroup = new AnnouncementGroup({
             name,
@@ -231,8 +338,9 @@ class AnnouncementService {
             tenantId: user.tenantId,
             members: uniqueMembers,
             admins: [user._id],
+            allowedSenders: allowedSenders.length > 0 ? allowedSenders : [],
             createdBy: user._id,
-            isReadOnly: true // Default to broadcast mode
+            isReadOnly: allowedSenders.length === 0,
         });
 
         await newGroup.save();
@@ -241,9 +349,13 @@ class AnnouncementService {
 
     /**
      * Get full group details including populated members, admins, allowedSenders.
-     * For tenant/global groups, resolves members dynamically from User collection.
      */
     async getGroupDetails(groupId, user) {
+        if (!(await isAnnouncementEnabled(user))) {
+            throw new AppError('Announcement service is currently disabled for your Jamaat.', 503);
+        }
+        await this._assertGroupAccess(groupId, user, 'read');
+
         const group = await AnnouncementGroup.findById(groupId)
             .populate('admins', 'fullname profileImage role title belongsto')
             .populate('allowedSenders', 'fullname profileImage role title belongsto')
@@ -251,37 +363,42 @@ class AnnouncementService {
             .populate('createdBy', 'fullname profileImage role')
             .populate({
                 path: 'pinnedMessage.messageId',
-                populate: { path: 'senderId', select: 'fullname profileImage' }
+                populate: { path: 'senderId', select: 'fullname profileImage' },
             })
             .populate('pinnedMessage.pinnedBy', 'fullname profileImage')
             .lean();
 
         if (!group) throw new AppError('Group not found', 404);
 
-        // For global/tenant groups, members are resolved dynamically
         let resolvedMembers = group.members || [];
+        let memberCount = resolvedMembers.length;
+
         if (group.type === 'global_jamiat') {
-            const User = require('../models/users');
-            resolvedMembers = await User.find({}, 'fullname profileImage role title belongsto').lean();
+            [resolvedMembers, memberCount] = await Promise.all([
+                User.find({}, 'fullname profileImage role title belongsto')
+                    .sort({ fullname: 1 })
+                    .limit(MAX_RESOLVED_MEMBERS)
+                    .lean(),
+                User.countDocuments({}),
+            ]);
         } else if (group.type === 'tenant_jamaat' && group.tenantId) {
-            const User = require('../models/users');
-            resolvedMembers = await User.find({ tenantId: group.tenantId }, 'fullname profileImage role title belongsto').lean();
+            [resolvedMembers, memberCount] = await Promise.all([
+                User.find({ tenantId: group.tenantId }, 'fullname profileImage role title belongsto')
+                    .sort({ fullname: 1 })
+                    .limit(MAX_RESOLVED_MEMBERS)
+                    .lean(),
+                User.countDocuments({ tenantId: group.tenantId }),
+            ]);
         }
 
-        return { ...group, resolvedMembers };
+        return { ...group, resolvedMembers, memberCount };
     }
 
     /**
      * Update group settings: name, groupIcon, allowedSenders.
-     * Only rootadmin/superadmin can do this.
      */
     async updateGroupSettings(groupId, user, updates) {
-        if (!['rootadmin', 'superadmin'].includes(user.role)) {
-            throw new AppError('Only super/root admins can update group settings', 403);
-        }
-
-        const group = await AnnouncementGroup.findById(groupId);
-        if (!group) throw new AppError('Group not found', 404);
+        const group = await this._assertGroupAccess(groupId, user, 'manage');
 
         if (updates.name !== undefined) {
             group.name = updates.name.trim();
@@ -290,30 +407,40 @@ class AnnouncementService {
             group.groupIcon = updates.groupIcon;
         }
         if (updates.allowedSenders !== undefined) {
+            if (user.role !== 'rootadmin' && updates.allowedSenders.length > 0) {
+                const uniqueSenders = [...new Set(updates.allowedSenders.map(String))];
+                const validSenders = await User.countDocuments({
+                    _id: { $in: uniqueSenders },
+                    tenantId: user.tenantId,
+                });
+                if (validSenders !== uniqueSenders.length) {
+                    throw new AppError('All allowed senders must belong to your Jamaat.', 403);
+                }
+            }
             group.allowedSenders = updates.allowedSenders;
         }
 
         await group.save();
 
-        // Get full details with resolvedMembers
         const populated = await this.getGroupDetails(groupId, user);
-
-        const { emitAnnouncementGroupUpdated } = require('../utils/socketEmit');
         emitAnnouncementGroupUpdated(groupId, populated);
 
         return populated;
     }
 
     /**
-     * Edit a message's text content.
-     * Only the original sender can edit their own message.
-     * Only text content is editable (not media/polls).
+     * Edit a message's text content. Only the original sender can edit their own message.
      */
     async editMessage(groupId, messageId, user, newContent) {
+        if (!(await isAnnouncementEnabled(user))) {
+            throw new AppError('Announcement service is currently disabled for your Jamaat.', 503);
+        }
+        await this._assertGroupAccess(groupId, user, 'read');
+
         const message = await AnnouncementMessage.findById(messageId);
         if (!message) throw new AppError('Message not found', 404);
-        if (message.groupId.toString() !== groupId) throw new AppError('Message does not belong to this group', 400);
-        if (message.senderId.toString() !== user._id.toString()) {
+        if (!sameId(message.groupId, groupId)) throw new AppError('Message does not belong to this group', 400);
+        if (!sameId(message.senderId, user._id)) {
             throw new AppError('You can only edit your own messages', 403);
         }
         if (message.isDeleted) throw new AppError('Cannot edit a deleted message', 400);
@@ -322,47 +449,52 @@ class AnnouncementService {
         message.isEdited = true;
         await message.save();
 
-        const { emitAnnouncementMessageEdited } = require('../utils/socketEmit');
         emitAnnouncementMessageEdited(groupId, messageId, message.content, message.isEdited);
-
         return { messageId, content: message.content, isEdited: true };
     }
 
     /**
      * Delete a message for everyone.
-     * Sender can delete their own messages; admins can delete any message.
+     * Sender can delete their own messages; tenant-scoped superadmin/rootadmin can delete within scope.
      */
     async deleteMessageForEveryone(groupId, messageId, user) {
+        if (!(await isAnnouncementEnabled(user))) {
+            throw new AppError('Announcement service is currently disabled for your Jamaat.', 503);
+        }
+        const group = await this._assertGroupAccess(groupId, user, 'read');
+
         const message = await AnnouncementMessage.findById(messageId);
         if (!message) throw new AppError('Message not found', 404);
-        if (message.groupId.toString() !== groupId) throw new AppError('Message does not belong to this group', 400);
+        if (!sameId(message.groupId, groupId)) throw new AppError('Message does not belong to this group', 400);
 
-        const isSender = message.senderId.toString() === user._id.toString();
-        const isAdmin = ['rootadmin', 'superadmin'].includes(user.role);
+        const isSender = sameId(message.senderId, user._id);
+        const isScopedAdmin = user.role === 'rootadmin'
+            || (user.role === 'superadmin' && group.type !== 'global_jamiat' && sameId(group.tenantId, user.tenantId));
 
-        if (!isSender && !isAdmin) {
+        if (!isSender && !isScopedAdmin) {
             throw new AppError('You can only delete your own messages', 403);
         }
 
         message.isDeleted = true;
         await message.save();
 
-        const { emitAnnouncementMessageDeleted } = require('../utils/socketEmit');
         emitAnnouncementMessageDeleted(groupId, messageId);
-
         return { messageId, deleted: true };
     }
 
     /**
      * Delete a message for the requesting user only.
-     * The message remains visible to all other users.
      */
     async deleteMessageForMe(groupId, messageId, user) {
+        if (!(await isAnnouncementEnabled(user))) {
+            throw new AppError('Announcement service is currently disabled for your Jamaat.', 503);
+        }
+        await this._assertGroupAccess(groupId, user, 'read');
+
         const message = await AnnouncementMessage.findById(messageId);
         if (!message) throw new AppError('Message not found', 404);
-        if (message.groupId.toString() !== groupId) throw new AppError('Message does not belong to this group', 400);
+        if (!sameId(message.groupId, groupId)) throw new AppError('Message does not belong to this group', 400);
 
-        // Use $addToSet to prevent duplicates
         await AnnouncementMessage.updateOne(
             { _id: messageId },
             { $addToSet: { deletedFor: user._id } }
@@ -373,60 +505,59 @@ class AnnouncementService {
 
     /**
      * Fetch shared media for a group, filtered by type.
-     * Types: 'images' (image/video), 'docs' (pdf/document), 'links' (URLs in content)
      */
     async getGroupMedia(groupId, user, type = 'images', page = 1, limit = 30) {
-        const group = await AnnouncementGroup.findById(groupId);
-        if (!group) throw new AppError('Group not found', 404);
+        if (!(await isAnnouncementEnabled(user))) {
+            throw new AppError('Announcement service is currently disabled for your Jamaat.', 503);
+        }
+        await this._assertGroupAccess(groupId, user, 'read');
 
-        const skip = (page - 1) * limit;
+        const safeLimit = Math.min(Math.max(1, Number(limit) || 30), 100);
+        const safePage = Math.max(1, Number(page) || 1);
+        const skip = (safePage - 1) * safeLimit;
 
         if (type === 'links') {
-            // Find messages with URLs in content
             const urlRegex = /https?:\/\/[^\s]+/;
             const messages = await AnnouncementMessage.find({
-                    groupId,
-                    isDeleted: false,
-                    deletedFor: { $nin: [user._id] },
-                    content: { $regex: urlRegex }
-                })
+                groupId,
+                isDeleted: false,
+                deletedFor: { $nin: [user._id] },
+                content: { $regex: urlRegex },
+            })
                 .sort({ createdAt: -1 })
                 .skip(skip)
-                .limit(limit)
+                .limit(safeLimit)
                 .populate('senderId', 'fullname profileImage')
                 .select('content senderId createdAt')
                 .lean();
 
-            // Extract URLs from content
             const extractRegex = /https?:\/\/[^\s]+/g;
-            return messages.map(msg => {
+            return messages.map((msg) => {
                 const urls = msg.content.match(extractRegex) || [];
                 return { ...msg, urls };
             });
         }
 
-        // For images and docs
         const mediaTypeFilter = type === 'images'
             ? { $in: ['image', 'video'] }
             : { $in: ['pdf', 'document'] };
 
         const messages = await AnnouncementMessage.find({
-                groupId,
-                isDeleted: false,
-                deletedFor: { $nin: [user._id] },
-                'media.type': mediaTypeFilter
-            })
+            groupId,
+            isDeleted: false,
+            deletedFor: { $nin: [user._id] },
+            'media.type': mediaTypeFilter,
+        })
             .sort({ createdAt: -1 })
             .skip(skip)
-            .limit(limit)
+            .limit(safeLimit)
             .populate('senderId', 'fullname profileImage')
             .select('media senderId createdAt')
             .lean();
 
-        // Flatten: one entry per media item (a message could have multiple)
         const items = [];
-        messages.forEach(msg => {
-            msg.media.forEach(m => {
+        messages.forEach((msg) => {
+            msg.media.forEach((m) => {
                 const isMatch = type === 'images'
                     ? ['image', 'video'].includes(m.type)
                     : ['pdf', 'document'].includes(m.type);
@@ -435,7 +566,7 @@ class AnnouncementService {
                         ...m,
                         senderId: msg.senderId,
                         messageId: msg._id,
-                        createdAt: msg.createdAt
+                        createdAt: msg.createdAt,
                     });
                 }
             });
@@ -446,22 +577,19 @@ class AnnouncementService {
 
     /**
      * Pin a message to the group.
-     * Only users who can send messages can pin.
      */
     async pinMessage(groupId, messageId, user, durationHours = null) {
-        const group = await AnnouncementGroup.findById(groupId);
-        if (!group) throw new AppError('Group not found', 404);
-
-        if (!this.canSendMessage(group, user)) {
-            throw new AppError('You do not have permission to pin messages in this group', 403);
+        if (!(await isAnnouncementEnabled(user))) {
+            throw new AppError('Announcement service is currently disabled for your Jamaat.', 503);
         }
+        const group = await this._assertGroupAccess(groupId, user, 'write');
 
         const message = await AnnouncementMessage.findById(messageId)
             .populate('senderId', 'fullname profileImage')
             .lean();
-            
+
         if (!message) throw new AppError('Message not found', 404);
-        if (message.groupId.toString() !== groupId) throw new AppError('Message does not belong to this group', 400);
+        if (!sameId(message.groupId, groupId)) throw new AppError('Message does not belong to this group', 400);
         if (message.isDeleted) throw new AppError('Cannot pin a deleted message', 400);
 
         let expiresAt = null;
@@ -474,18 +602,16 @@ class AnnouncementService {
             messageId,
             pinnedBy: user._id,
             pinnedAt: new Date(),
-            expiresAt
+            expiresAt,
         };
 
         group.pinnedMessage = pinMetadata;
         await group.save();
 
-        const { emitAnnouncementMessagePinned } = require('../utils/socketEmit');
-        
         emitAnnouncementMessagePinned(groupId, {
             ...pinMetadata,
             messageId: message,
-            pinnedBy: { _id: user._id, fullname: user.fullname, profileImage: user.profileImage }
+            pinnedBy: { _id: user._id, fullname: user.fullname, profileImage: user.profileImage },
         });
 
         return pinMetadata;
@@ -495,19 +621,15 @@ class AnnouncementService {
      * Unpin the current pinned message.
      */
     async unpinMessage(groupId, user) {
-        const group = await AnnouncementGroup.findById(groupId);
-        if (!group) throw new AppError('Group not found', 404);
-
-        if (!this.canSendMessage(group, user)) {
-            throw new AppError('You do not have permission to unpin messages in this group', 403);
+        if (!(await isAnnouncementEnabled(user))) {
+            throw new AppError('Announcement service is currently disabled for your Jamaat.', 503);
         }
+        const group = await this._assertGroupAccess(groupId, user, 'write');
 
         group.pinnedMessage = null;
         await group.save();
 
-        const { emitAnnouncementMessageUnpinned } = require('../utils/socketEmit');
         emitAnnouncementMessageUnpinned(groupId);
-
         return { success: true };
     }
 }

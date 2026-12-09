@@ -8,7 +8,9 @@ const validateRequest = require('../middlewares/validateRequest');
 const {
     createOccasionSchema,
     updateOccasionSchema,
-    updateAttendanceSchema
+    updateAttendanceSchema,
+    paginatedOccasionsQuerySchema,
+    presencePingSchema,
 } = require('../validators/occasionValidators');
 const AppError = require('../utils/AppError');
 
@@ -38,6 +40,12 @@ router.patch('/update/:id', authGroup, resolveTenant, validateRequest({ body: up
 // PATCH /end/:id — Admin/SuperAdmin instant end occasion
 router.patch('/end/:id', authAdmin, resolveTenant, occasionController.endOccasion);
 
+// GET /:id/presence-status — Batch geofence verification status for group/tenant members
+router.get('/:id/presence-status', verifyToken, resolveTenant, occasionController.getPresenceStatus);
+
+// POST /presence — Report device live GPS presence for active geofenced events
+router.post('/presence', verifyToken, resolveTenant, validateRequest({ body: presencePingSchema }), occasionController.reportPresence);
+
 // PATCH /attendance/:id — Role-scoped attendance + rating submission
 router.patch('/attendance/:id', verifyToken, resolveTenant, validateRequest({ body: updateAttendanceSchema }), occasionController.updateAttendance);
 
@@ -51,7 +59,7 @@ router.post('/image/:id', verifyToken, resolveTenant, upload.single('photo'), oc
 router.get('/fetch/all', verifyToken, resolveTenant, occasionController.fetchAll);
 
 // GET /fetch/paginated — Fetch paginated occasions
-router.get('/fetch/paginated', verifyToken, resolveTenant, occasionController.fetchPaginated);
+router.get('/fetch/paginated', verifyToken, resolveTenant, validateRequest({ query: paginatedOccasionsQuerySchema }), occasionController.fetchPaginated);
 
 // GET /fetch/id/:id — Fetch occasion by ID
 router.get('/fetch/id/:id', verifyToken, resolveTenant, occasionController.fetchById);

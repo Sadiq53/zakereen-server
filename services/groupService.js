@@ -4,10 +4,12 @@ const { hashPassword } = require('../middlewares/auth');
 const AppError = require('../utils/AppError');
 const { emitGroupCreated, emitGroupUpdated, emitGroupDeleted, emitUserUpdated } = require('../utils/socketEmit');
 const { tenantQuery } = require('../utils/tenantScope');
+const { resolveUserGroup } = require('../utils/resolveUserGroup');
+const { withTransaction, sessionOpts } = require('../utils/withTransaction');
 
 exports.getAllGroups = async (tenantId) => {
     const query = tenantQuery(tenantId);
-    return await groupClient.find(query);
+    return await groupClient.find(query).lean();
 };
 
 exports.getGroupById = async (tenantId, groupId) => {
@@ -20,66 +22,75 @@ exports.getGroupById = async (tenantId, groupId) => {
 };
 
 exports.createGroup = async (tenantId, name, adminId, userDetails) => {
-    const existingGroup = await groupClient.findOne({ tenantId, name });
-    if (existingGroup) {
-        throw new AppError('Group with this name already exists.', 400);
-    }
-
-    let existingUser = null;
-    if (userDetails) {
-        // Duplicate check must be TENANT-SCOPED and only match on genuinely unique
-        // fields. `userid` (ITS id) is the real identifier; `phone` is matched only
-        // when actually provided (an empty/absent phone must NOT collide with other
-        // phone-less users). Full names legitimately repeat, so they are not matched.
-        const orConditions = [{ userid: userDetails.userid }];
-        if (userDetails.phone) {
-            orConditions.push({ phone: userDetails.phone });
-        }
-        existingUser = await userClient.findOne({ tenantId, $or: orConditions });
-        if (existingUser) {
-            throw new AppError("A user with the same ITS ID or phone already exists.", 400);
-        }
-    }
-
-    let groupAdmin;
-    let createdUser = null;
-
-    if (adminId) {
-        const adminUser = await userClient.findById(adminId);
-        if (!adminUser) {
-            throw new AppError('Invalid admin ID. User not found.', 400);
-        }
-        groupAdmin = adminId;
-        createdUser = adminUser;
-        adminUser.belongsto = name;
-        if (adminUser.role === 'member') {
-            adminUser.role = 'groupadmin';
-        }
-        await adminUser.save();
-    } else if (userDetails) {
-        const hashedPass = await hashPassword(String(userDetails.userid));
-        const newUserPayload = {
-            ...userDetails,
-            tenantId,
-            belongsto: name,
-            role: 'groupadmin',
-            title: userDetails.title || 'Mulla', // respect the entered title (was hardcoded 'tipper')
-            userpass: hashedPass,
-        };
-        createdUser = await userClient.create(newUserPayload);
-        groupAdmin = createdUser._id;
-    } else {
+    if (!adminId && !userDetails) {
         throw new AppError('Either adminId or userDetails must be provided.', 400);
     }
 
-    const createGroup = {
-        tenantId,
-        name,
-        admin: String(groupAdmin),
-        members: [String(groupAdmin)],
-    };
+    // Hash password outside the transaction so bcrypt CPU work never holds DB locks
+    const preHashedPass = userDetails ? await hashPassword(String(userDetails.userid)) : null;
 
-    const newGroup = await groupClient.create(createGroup);
+    const { newGroup, createdUser } = await withTransaction(async (session) => {
+        const opts = sessionOpts(session);
+        const existingGroup = await groupClient.findOne({ tenantId, name }).session(session);
+        if (existingGroup) {
+            throw new AppError('Group with this name already exists.', 400);
+        }
+
+        if (userDetails) {
+            const orConditions = [{ userid: userDetails.userid }];
+            if (userDetails.phone) {
+                orConditions.push({ phone: userDetails.phone });
+            }
+            const existingUser = await userClient.findOne({ tenantId, $or: orConditions }).session(session);
+            if (existingUser) {
+                throw new AppError('A user with the same ITS ID or phone already exists.', 400);
+            }
+        }
+
+        let groupAdmin;
+        let userDoc = null;
+
+        if (adminId) {
+            const adminUser = await userClient.findOne({ _id: adminId, tenantId }).session(session);
+            if (!adminUser) {
+                throw new AppError('Invalid admin ID. User not found in this Jamaat.', 400);
+            }
+            groupAdmin = adminId;
+            userDoc = adminUser;
+            adminUser.belongsto = name;
+            if (adminUser.role === 'member') {
+                adminUser.role = 'groupadmin';
+            }
+            await adminUser.save(opts);
+        } else {
+            userDoc = new userClient({
+                ...userDetails,
+                tenantId,
+                belongsto: name,
+                role: 'groupadmin',
+                title: userDetails.title || 'Mulla',
+                userpass: preHashedPass,
+                mustChangePassword: true,
+            });
+            await userDoc.save(opts);
+            groupAdmin = userDoc._id;
+        }
+
+        const groupDoc = new groupClient({
+            tenantId,
+            name,
+            admin: String(groupAdmin),
+            members: [String(groupAdmin)],
+        });
+        await groupDoc.save(opts);
+
+        if (userDoc) {
+            userDoc.groupId = groupDoc._id;
+            await userDoc.save(opts);
+        }
+
+        return { newGroup: groupDoc, createdUser: userDoc };
+    });
 
     emitGroupCreated(newGroup);
     if (createdUser) {
@@ -93,77 +104,116 @@ exports.createGroup = async (tenantId, name, adminId, userDetails) => {
 };
 
 exports.updateGroup = async (tenantId, caller, groupId, name) => {
-    const query = tenantQuery(tenantId, { _id: groupId });
-    const group = await groupClient.findOne(query);
-    if (!group) {
-        throw new AppError('Group not found.', 404);
-    }
+    const group = await withTransaction(async (session) => {
+        const opts = sessionOpts(session);
+        const query = tenantQuery(tenantId, { _id: groupId });
+        const groupDoc = await groupClient.findOne(query).session(session);
+        if (!groupDoc) {
+            throw new AppError('Group not found.', 404);
+        }
 
-    if (caller.role === 'groupadmin' && group.admin.toString() !== caller._id.toString()) {
-        throw new AppError('Access denied. You can only update your own group.', 403);
-    }
+        if (caller.role === 'groupadmin' && (!groupDoc.admin || groupDoc.admin.toString() !== caller._id.toString())) {
+            throw new AppError('Access denied. You can only update your own group.', 403);
+        }
 
-    group.name = name || group.name;
-    await group.save();
+        const oldName = groupDoc.name;
+        groupDoc.name = name || groupDoc.name;
+        groupDoc.updatedat = new Date();
+        await groupDoc.save(opts);
+
+        if (name && name !== oldName) {
+            await userClient.updateMany(
+                tenantQuery(tenantId, { groupId: groupDoc._id }),
+                { $set: { belongsto: groupDoc.name } },
+                opts
+            );
+            await userClient.updateMany(
+                tenantQuery(tenantId, { belongsto: oldName, groupId: null }),
+                { $set: { belongsto: groupDoc.name } },
+                opts
+            );
+        }
+
+        return groupDoc;
+    });
 
     emitGroupUpdated(group);
-
     return group;
 };
 
 exports.deleteGroup = async (tenantId, groupId) => {
-    const query = tenantQuery(tenantId, { _id: groupId });
-    const group = await groupClient.findOneAndDelete(query);
-    if (!group) {
-        throw new AppError('Group not found.', 404);
-    }
-
-    if (group.admin) {
-        const oldAdminUser = await userClient.findById(group.admin);
-        if (oldAdminUser && oldAdminUser.role === 'groupadmin') {
-            oldAdminUser.role = 'member';
-            await oldAdminUser.save();
+    const group = await withTransaction(async (session) => {
+        const opts = sessionOpts(session);
+        const query = tenantQuery(tenantId, { _id: groupId });
+        const deleted = await groupClient.findOneAndDelete(query, opts);
+        if (!deleted) {
+            throw new AppError('Group not found.', 404);
         }
-    }
 
-    const userUpdateQuery = tenantQuery(tenantId, { belongsto: group.name });
-    await userClient.updateMany(
-        userUpdateQuery,
-        { $set: { belongsto: '' } }
-    );
-    
+        if (deleted.admin) {
+            const oldAdminUser = await userClient.findById(deleted.admin).session(session);
+            if (oldAdminUser && oldAdminUser.role === 'groupadmin') {
+                oldAdminUser.role = 'member';
+                await oldAdminUser.save(opts);
+            }
+        }
+
+        await userClient.updateMany(
+            tenantQuery(tenantId, { $or: [{ groupId: deleted._id }, { belongsto: deleted.name }] }),
+            { $set: { belongsto: '', groupId: null } },
+            opts
+        );
+
+        return deleted;
+    });
+
     emitGroupDeleted(group.tenantId, groupId);
 };
 
 exports.transferRole = async (tenantId, caller, groupId, newAdminId) => {
-    const query = tenantQuery(tenantId, { _id: groupId });
-    const group = await groupClient.findOne(query);
-    if (!group) {
-        throw new AppError('Group not found.', 404);
-    }
+    const { group, newAdminUser, oldAdminUser } = await withTransaction(async (session) => {
+        const opts = sessionOpts(session);
+        const query = tenantQuery(tenantId, { _id: groupId });
+        const groupDoc = await groupClient.findOne(query).session(session);
+        if (!groupDoc) {
+            throw new AppError('Group not found.', 404);
+        }
 
-    if (caller.role === 'groupadmin' && group.admin.toString() !== caller._id.toString()) {
-        throw new AppError('Access denied. You can only transfer admin for your own group.', 403);
-    }
+        if (caller.role === 'groupadmin' && (!groupDoc.admin || groupDoc.admin.toString() !== caller._id.toString())) {
+            throw new AppError('Access denied. You can only transfer admin for your own group.', 403);
+        }
 
-    const newAdminUser = await userClient.findById(newAdminId);
-    if (!newAdminUser) {
-        throw new AppError('Invalid new admin ID. User not found.', 400);
-    }
+        const newAdmin = await userClient.findOne({ _id: newAdminId, tenantId: groupDoc.tenantId }).session(session);
+        if (!newAdmin) {
+            throw new AppError('Invalid new admin ID. User not found in this Jamaat.', 400);
+        }
 
-    if (newAdminUser.role === 'member') {
-        newAdminUser.role = 'groupadmin';
-        await newAdminUser.save();
-    }
+        if (newAdmin.role === 'member') {
+            newAdmin.role = 'groupadmin';
+            await newAdmin.save(opts);
+        }
 
-    const oldAdminUser = await userClient.findById(group.admin);
-    if (oldAdminUser && oldAdminUser.role === 'groupadmin') {
-        oldAdminUser.role = 'member';
-        await oldAdminUser.save();
-    }
+        const oldAdmin = groupDoc.admin ? await userClient.findById(groupDoc.admin).session(session) : null;
+        if (oldAdmin && oldAdmin.role === 'groupadmin' && String(oldAdmin._id) !== String(newAdmin._id)) {
+            oldAdmin.role = 'member';
+            await oldAdmin.save(opts);
+        }
 
-    group.admin = newAdminId;
-    await group.save();
+        groupDoc.admin = String(newAdminId);
+        if (!groupDoc.members.includes(String(newAdminId))) {
+            groupDoc.members.push(String(newAdminId));
+        }
+        groupDoc.updatedat = new Date();
+        await groupDoc.save(opts);
+
+        if (String(newAdmin.groupId) !== String(groupDoc._id) || newAdmin.belongsto !== groupDoc.name) {
+            newAdmin.groupId = groupDoc._id;
+            newAdmin.belongsto = groupDoc.name;
+            await newAdmin.save(opts);
+        }
+
+        return { group: groupDoc, newAdminUser: newAdmin, oldAdminUser: oldAdmin };
+    });
 
     emitGroupUpdated(group);
     emitUserUpdated(newAdminUser);
@@ -175,69 +225,83 @@ exports.transferRole = async (tenantId, caller, groupId, newAdminId) => {
 };
 
 exports.addMember = async (tenantId, caller, groupId, userId) => {
-    const query = tenantQuery(tenantId, { _id: groupId });
-    const group = await groupClient.findOne(query);
-    if (!group) {
-        throw new AppError('Group not found.', 404);
-    }
+    const { group, user } = await withTransaction(async (session) => {
+        const opts = sessionOpts(session);
+        const query = tenantQuery(tenantId, { _id: groupId });
+        const groupDoc = await groupClient.findOne(query).session(session);
+        if (!groupDoc) {
+            throw new AppError('Group not found.', 404);
+        }
 
-    if (caller.role === 'groupadmin' && group.admin.toString() !== caller._id.toString()) {
-        throw new AppError('You can only add members to your own group.', 403);
-    }
+        if (caller.role === 'groupadmin' && (!groupDoc.admin || groupDoc.admin.toString() !== caller._id.toString())) {
+            throw new AppError('You can only add members to your own group.', 403);
+        }
 
-    if (group.members.includes(userId)) {
-        throw new AppError('User is already a member of this group.', 400);
-    }
+        if (groupDoc.members.includes(String(userId))) {
+            throw new AppError('User is already a member of this group.', 400);
+        }
 
-    const userQuery = tenantQuery(tenantId, { _id: userId });
-    const user = await userClient.findOne(userQuery);
-    if (!user) {
-        throw new AppError('User not found.', 400);
-    }
+        const userDoc = await userClient.findOne(tenantQuery(tenantId, { _id: userId })).session(session);
+        if (!userDoc) {
+            throw new AppError('User not found.', 400);
+        }
 
-    if (group.admin && user.role === 'groupadmin') {
-        throw new AppError('Cannot assign groupadmin if the group already has one.', 400);
-    }
+        if (groupDoc.admin && userDoc.role === 'groupadmin') {
+            throw new AppError('Cannot assign groupadmin if the group already has one.', 400);
+        }
 
-    group.members.push(userId);
-    user.belongsto = group.name;
-    await user.save();
-    await group.save();
+        groupDoc.members.push(String(userId));
+        groupDoc.updatedat = new Date();
+        userDoc.belongsto = groupDoc.name;
+        userDoc.groupId = groupDoc._id;
+        await userDoc.save(opts);
+        await groupDoc.save(opts);
+
+        return { group: groupDoc, user: userDoc };
+    });
 
     emitGroupUpdated(group);
     emitUserUpdated(user);
-
     return group;
 };
 
 exports.transferMember = async (tenantId, caller, groupId, userId, newGroupId) => {
-    if (caller.role === 'groupadmin') {
-        const sourceQuery = tenantQuery(tenantId, { _id: groupId });
-        const sourceGroup = await groupClient.findOne(sourceQuery);
-        if (!sourceGroup || sourceGroup.admin.toString() !== caller._id.toString()) {
-            throw new AppError('You can only transfer members from your own group.', 403);
+    const { group, newGroup, user } = await withTransaction(async (session) => {
+        const opts = sessionOpts(session);
+
+        const groupDoc = await groupClient.findOne(tenantQuery(tenantId, { _id: groupId })).session(session);
+        if (caller.role === 'groupadmin') {
+            if (!groupDoc || !groupDoc.admin || groupDoc.admin.toString() !== caller._id.toString()) {
+                throw new AppError('You can only transfer members from your own group.', 403);
+            }
         }
-    }
 
-    const group = await groupClient.findOne(tenantQuery(tenantId, { _id: groupId }));
-    const newGroup = await groupClient.findOne(tenantQuery(tenantId, { _id: newGroupId }));
-    const user = await userClient.findOne(tenantQuery(tenantId, { _id: userId }));
+        const newGroupDoc = await groupClient.findOne(tenantQuery(tenantId, { _id: newGroupId })).session(session);
+        const userDoc = await userClient.findOne(tenantQuery(tenantId, { _id: userId })).session(session);
 
-    if (!group || !newGroup) {
-        throw new AppError('Group not found.', 404);
-    }
+        if (!groupDoc || !newGroupDoc) {
+            throw new AppError('Group not found.', 404);
+        }
 
-    if (!user || !group.members.includes(userId)) {
-        throw new AppError('User is not a member of this group.', 400);
-    }
+        if (!userDoc || !groupDoc.members.includes(String(userId))) {
+            throw new AppError('User is not a member of this group.', 400);
+        }
 
-    group.members = group.members.filter(member => member.toString() !== userId);
-    await group.save();
+        groupDoc.members = groupDoc.members.filter((member) => member.toString() !== String(userId));
+        groupDoc.updatedat = new Date();
+        await groupDoc.save(opts);
 
-    newGroup.members.push(userId);
-    user.belongsto = newGroup.name;
-    await user.save();
-    await newGroup.save();
+        if (!newGroupDoc.members.includes(String(userId))) {
+            newGroupDoc.members.push(String(userId));
+        }
+        newGroupDoc.updatedat = new Date();
+        userDoc.belongsto = newGroupDoc.name;
+        userDoc.groupId = newGroupDoc._id;
+        await userDoc.save(opts);
+        await newGroupDoc.save(opts);
+
+        return { group: groupDoc, newGroup: newGroupDoc, user: userDoc };
+    });
 
     emitGroupUpdated(group);
     emitGroupUpdated(newGroup);
@@ -247,26 +311,32 @@ exports.transferMember = async (tenantId, caller, groupId, userId, newGroupId) =
 };
 
 exports.removeMember = async (tenantId, caller, groupId, userId) => {
-    const query = tenantQuery(tenantId, { _id: groupId });
-    const group = await groupClient.findOne(query);
-    if (!group) {
-        throw new AppError('Group not found.', 404);
-    }
+    const { group, user } = await withTransaction(async (session) => {
+        const opts = sessionOpts(session);
+        const query = tenantQuery(tenantId, { _id: groupId });
+        const groupDoc = await groupClient.findOne(query).session(session);
+        if (!groupDoc) {
+            throw new AppError('Group not found.', 404);
+        }
 
-    if (caller.role === 'groupadmin' && group.admin.toString() !== caller._id.toString()) {
-        throw new AppError('You can only remove members from your own group.', 403);
-    }
+        if (caller.role === 'groupadmin' && (!groupDoc.admin || groupDoc.admin.toString() !== caller._id.toString())) {
+            throw new AppError('You can only remove members from your own group.', 403);
+        }
 
-    const userQuery = tenantQuery(tenantId, { _id: userId });
-    const user = await userClient.findOne(userQuery);
-    if (!user || !group.members.includes(userId)) {
-        throw new AppError('User is not a member of this group.', 400);
-    }
+        const userDoc = await userClient.findOne(tenantQuery(tenantId, { _id: userId })).session(session);
+        if (!userDoc || !groupDoc.members.includes(String(userId))) {
+            throw new AppError('User is not a member of this group.', 400);
+        }
 
-    group.members = group.members.filter(member => member.toString() !== userId);
-    user.belongsto = '';
-    await user.save();
-    await group.save();
+        groupDoc.members = groupDoc.members.filter((member) => member.toString() !== String(userId));
+        groupDoc.updatedat = new Date();
+        userDoc.belongsto = '';
+        userDoc.groupId = null;
+        await userDoc.save(opts);
+        await groupDoc.save(opts);
+
+        return { group: groupDoc, user: userDoc };
+    });
 
     emitGroupUpdated(group);
     emitUserUpdated(user);
@@ -277,26 +347,40 @@ exports.leaveGroup = async (tenantId, caller, userId) => {
         throw new AppError('You can only leave a group for yourself.', 403);
     }
 
-    if (!caller.belongsto) {
+    if (!caller.groupId && !caller.belongsto) {
         throw new AppError('You are not in any group.', 400);
     }
 
-    const query = tenantQuery(tenantId, { name: caller.belongsto });
-    const group = await groupClient.findOne(query);
-    if (!group) {
-        throw new AppError('Group not found.', 404);
-    }
+    const { group, updatedCaller } = await withTransaction(async (session) => {
+        const opts = sessionOpts(session);
+        const userDoc = await userClient.findById(caller._id).session(session);
+        if (!userDoc) {
+            throw new AppError('User not found.', 404);
+        }
 
-    if (group.admin.toString() === caller._id.toString()) {
-        throw new AppError('You must transfer admin rights before leaving the group.', 400);
-    }
+        const groupDoc = await resolveUserGroup(userDoc);
+        if (!groupDoc) {
+            throw new AppError('Group not found.', 404);
+        }
 
-    group.members = group.members.filter(member => member.toString() !== userId);
-    await group.save();
+        if (groupDoc.admin && groupDoc.admin.toString() === userDoc._id.toString()) {
+            throw new AppError('You must transfer admin rights before leaving the group.', 400);
+        }
 
-    caller.belongsto = '';
-    await caller.save();
+        await groupClient.updateOne(
+            { _id: groupDoc._id },
+            { $pull: { members: String(userId) }, $set: { updatedat: new Date() } },
+            opts
+        );
+        const refreshedGroup = await groupClient.findById(groupDoc._id).session(session);
+
+        userDoc.belongsto = '';
+        userDoc.groupId = null;
+        await userDoc.save(opts);
+
+        return { group: refreshedGroup || groupDoc, updatedCaller: userDoc };
+    });
 
     emitGroupUpdated(group);
-    emitUserUpdated(caller);
+    emitUserUpdated(updatedCaller);
 };

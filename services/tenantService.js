@@ -266,7 +266,7 @@ exports.getAllTenantsAnalytics = async () => {
  * Uses Redis caching for performance.
  */
 exports.getTenantStats = async (tenantId) => {
-    const cacheKey = `stats:tenant:v2:${tenantId}`;
+    const cacheKey = await cacheService.tenantKey(tenantId, 'stats:tenant:v2');
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;
 
@@ -336,13 +336,13 @@ exports.getTenantStats = async (tenantId) => {
             { $count: "uniqueParticipations" }
         ]),
 
-        // Top/Lowest Attendees Logic
+        // Top/Lowest Attendees Logic (use $facet so $lookup only runs on <= 20 users)
         Attendance.aggregate([
             { $match: { tenantId: tenantObjectId } },
-            { $group: { 
-                _id: "$user", 
-                totalRecords: { $sum: 1 }, 
-                presentCount: { $sum: { $cond: [{ $eq: ["$status", "present"] }, 1, 0] } } 
+            { $group: {
+                _id: "$user",
+                totalRecords: { $sum: 1 },
+                presentCount: { $sum: { $cond: [{ $eq: ["$status", "present"] }, 1, 0] } }
             }},
             { $match: { totalRecords: { $gt: 0 } } },
             { $project: {
@@ -351,22 +351,36 @@ exports.getTenantStats = async (tenantId) => {
                 presentCount: 1,
                 totalRecords: 1
             }},
-            { $lookup: {
-                from: "users",
-                localField: "_id",
-                foreignField: "_id",
-                as: "user"
-            }},
-            { $unwind: "$user" },
-            { $project: {
-                userId: "$user._id",
-                name: "$user.fullname",
-                its: "$user.userid",
-                ratio: 1,
-                presentCount: 1,
-                totalRecords: 1
-            }},
-            { $sort: { ratio: -1, presentCount: -1 } }
+            { $facet: {
+                top: [
+                    { $sort: { ratio: -1, presentCount: -1 } },
+                    { $limit: 10 },
+                    { $lookup: { from: "users", localField: "_id", foreignField: "_id", as: "user" } },
+                    { $unwind: "$user" },
+                    { $project: {
+                        userId: "$user._id",
+                        name: "$user.fullname",
+                        its: "$user.userid",
+                        ratio: 1,
+                        presentCount: 1,
+                        totalRecords: 1
+                    }}
+                ],
+                lowest: [
+                    { $sort: { ratio: 1, presentCount: 1 } },
+                    { $limit: 10 },
+                    { $lookup: { from: "users", localField: "_id", foreignField: "_id", as: "user" } },
+                    { $unwind: "$user" },
+                    { $project: {
+                        userId: "$user._id",
+                        name: "$user.fullname",
+                        its: "$user.userid",
+                        ratio: 1,
+                        presentCount: 1,
+                        totalRecords: 1
+                    }}
+                ]
+            }}
         ])
     ]);
 
@@ -380,19 +394,16 @@ exports.getTenantStats = async (tenantId) => {
         ? ((uniqueParticipations / (occasionCount * groupCount)) * 100)
         : 0;
 
-    const topAttendees = attendeeAgg.slice(0, 10).map(a => ({
+    const facetResult = attendeeAgg[0] || { top: [], lowest: [] };
+    const topAttendees = facetResult.top.map(a => ({
         ...a,
         ratio: parseFloat(a.ratio.toFixed(1))
     }));
-    
-    // Sort ascending for lowest, but only consider people with > 0 records
-    const lowestAttendees = [...attendeeAgg]
-        .sort((a, b) => a.ratio - b.ratio)
-        .slice(0, 10)
-        .map(a => ({
-            ...a,
-            ratio: parseFloat(a.ratio.toFixed(1))
-        }));
+
+    const lowestAttendees = facetResult.lowest.map(a => ({
+        ...a,
+        ratio: parseFloat(a.ratio.toFixed(1))
+    }));
 
     const stats = { 
         userCount, 
@@ -415,7 +426,7 @@ exports.getTenantStats = async (tenantId) => {
  * Cached in Redis to prevent heavy DB load.
  */
 exports.getGlobalStats = async () => {
-    const cacheKey = 'stats:global:v2';
+    const cacheKey = await cacheService.globalKey('stats:global:v2');
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;
 
@@ -565,7 +576,8 @@ exports.getGlobalStats = async () => {
  * Optimized: batches attendance stats and group lookups to avoid N+1 queries.
  */
 exports.getTenantMiqaats = async (tenantId, limit = 5) => {
-    const cacheKey = `miqaats:tenant:v1:${tenantId}:${limit}`;
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 5), 100);
+    const cacheKey = await cacheService.tenantKey(tenantId, `miqaats:v1:${safeLimit}`);
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;
 
@@ -573,7 +585,7 @@ exports.getTenantMiqaats = async (tenantId, limit = 5) => {
     const miqaats = await Occasion.find({ tenantId })
         .select('_id name start_at ends_at locationName created_by events images tenantId')
         .sort({ start_at: -1 })
-        .limit(limit)
+        .limit(safeLimit)
         .lean();
 
     if (miqaats.length === 0) {

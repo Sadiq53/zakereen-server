@@ -26,6 +26,14 @@ exports.createOccasionSchema = z.object({
     duration: z.number().min(30, 'Duration must be at least 30 minutes').max(480, 'Duration cannot exceed 8 hours').optional()
 });
 
+const geoLocationSchema = z.object({
+    latitude: z.number().min(-90).max(90),
+    longitude: z.number().min(-180).max(180),
+    accuracy: z.number().min(0).optional().nullable(),
+    mocked: z.boolean().optional().default(false),
+    timestamp: z.union([z.number(), z.string()]).optional().nullable(),
+});
+
 exports.updateOccasionSchema = z.object({
     name: z.string().optional(),
     start_at: z.string().optional(),
@@ -44,14 +52,27 @@ exports.updateOccasionSchema = z.object({
     removedEventIds: z.array(z.string()).optional(),
     attendance: z.array(z.object({
         userId: z.string(),
-        status: z.enum(['present', 'excused', 'absent'])
+        status: z.enum(['present', 'excused', 'absent']),
+        location: geoLocationSchema.optional().nullable(),
     })).optional()
 });
 
 exports.updateAttendanceSchema = z.object({
     attendance: z.array(z.object({
         userId: z.string(),
-        status: z.enum(['present', 'excused', 'absent'])
+        status: z.enum(['present', 'excused', 'absent']),
+        location: geoLocationSchema.optional().nullable(),
     })).optional(),
+    callerLocation: geoLocationSchema.optional().nullable(),
     events: z.array(z.any()).optional()
+});
+
+exports.presencePingSchema = geoLocationSchema.extend({
+    occasionId: z.string().optional().nullable(),
+});
+
+exports.paginatedOccasionsQuerySchema = z.object({
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(15),
+    tenantId: z.string().optional(),
 });

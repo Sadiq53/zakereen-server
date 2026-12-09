@@ -1,6 +1,7 @@
 const asyncHandler = require('express-async-handler');
 const tenantService = require('../services/tenantService');
 const Tenant = require('../models/tenant');
+const { escapeRegex } = require('../utils/regexUtils');
 
 exports.createTenant = asyncHandler(async (req, res) => {
     const tenant = await tenantService.createTenant(req.body);
@@ -19,9 +20,16 @@ exports.listTenants = asyncHandler(async (req, res) => {
 
 exports.searchTenants = asyncHandler(async (req, res) => {
     const { q } = req.query;
-    if (!q) return res.status(200).json({ tenants: [] });
-    
-    const tenants = await Tenant.find({ name: { $regex: q, $options: 'i' } })
+    if (!q || !String(q).trim()) return res.status(200).json({ tenants: [] });
+
+    const statusFilter = req.originalUrl.includes('/admin/')
+        ? { $ne: 'deleted' }
+        : 'active';
+
+    const tenants = await Tenant.find({
+        status: statusFilter,
+        name: { $regex: escapeRegex(String(q).trim()), $options: 'i' },
+    })
         .select('_id name')
         .limit(20)
         .lean();
@@ -71,7 +79,15 @@ exports.getAllTenantsAnalytics = asyncHandler(async (req, res) => {
 
 exports.getAuditLogs = asyncHandler(async (req, res) => {
     const AuditLog = require('../models/auditLog');
-    const logs = await AuditLog.find().sort({ timestamp: -1 }).limit(100).populate('actor', 'userid');
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(Math.max(1, parseInt(req.query.limit, 10) || 100), 200);
+    const skip = (page - 1) * limit;
+    const logs = await AuditLog.find()
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .populate('actor', 'userid fullname')
+        .lean();
     res.status(200).json({ success: true, data: logs });
 });
 
@@ -80,4 +96,19 @@ exports.getTenantMiqaats = asyncHandler(async (req, res) => {
     const limit = parseInt(req.query.limit) || 5;
     const miqaats = await tenantService.getTenantMiqaats(id, limit);
     res.status(200).json({ success: true, data: miqaats });
+});
+
+exports.toggleAnnouncementService = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const { enabled } = req.body;
+    if (typeof enabled !== 'boolean') {
+        return res.status(400).json({ success: false, error: '`enabled` (boolean) is required.' });
+    }
+    const tenant = await Tenant.findById(id);
+    if (!tenant || tenant.status === 'deleted') {
+        return res.status(404).json({ success: false, error: 'Tenant not found.' });
+    }
+    tenant.settings = { ...tenant.settings, announcementEnabled: enabled };
+    await tenant.save();
+    res.status(200).json({ success: true, data: { announcementEnabled: enabled } });
 });

@@ -30,6 +30,8 @@ router.delete('/tenants/:id', auditAction('tenant.delete', 'Tenant'), tenantCont
 router.post('/tenants/:id/suspend', validateRequest({ body: suspendTenantSchema }), auditAction('tenant.suspend', 'Tenant'), tenantController.suspendTenant);
 router.post('/tenants/:id/reactivate', auditAction('tenant.reactivate', 'Tenant'), tenantController.reactivateTenant);
 router.post('/tenants/:id/coordinator', validateRequest({ body: assignCoordinatorSchema }), auditAction('tenant.assignCoordinator', 'Tenant'), tenantController.assignCoordinator);
+// Announcement service toggle (rootadmin only)
+router.post('/tenants/:id/announcement-toggle', tenantController.toggleAnnouncementService);
 
 // Stats
 router.get('/stats/global', tenantController.getGlobalStats);

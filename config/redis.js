@@ -2,60 +2,115 @@ const Redis = require('ioredis');
 const logger = require('../utils/logger');
 require('dotenv').config();
 
-const REDIS_URL = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
-
 /**
- * Unified Redis connection factory.
- * 
- * - cacheClient:  Used by cacheService for key-value caching (maxRetriesPerRequest: 3)
- * - bullClient:   Used by BullMQ queues/workers (maxRetriesPerRequest: null, required by BullMQ)
- * 
- * Both share the same REDIS_URL so they connect to the same Redis instance.
+ * Resolves the Redis connection URL and TLS settings from environment variables.
+ *
+ * Supports:
+ *   - Full connection URL via REDIS_URL (redis:// or rediss://), with optional
+ *     REDIS_PORT override/defaulting.
+ *   - Discrete host/port via REDIS_HOST + REDIS_PORT (+ optional REDIS_USERNAME,
+ *     REDIS_PASSWORD, REDIS_TLS).
  */
+function resolveRedisConfig() {
+    const port = process.env.REDIS_PORT ? String(process.env.REDIS_PORT).trim() : '6379';
+    const rawUrl = process.env.REDIS_URL ? process.env.REDIS_URL.trim() : '';
 
-let cacheClient;
-let bullClient;
-
-try {
-    cacheClient = new Redis(REDIS_URL, {
-        maxRetriesPerRequest: 3,
-        retryStrategy(times) {
-            const delay = Math.min(times * 50, 2000);
-            return delay;
+    if (rawUrl) {
+        const parsed = new URL(rawUrl);
+        if (process.env.REDIS_PORT && process.env.REDIS_PORT.trim() !== '') {
+            parsed.port = port;
+        } else if (!parsed.port) {
+            parsed.port = port;
         }
-    });
+        const isTls = parsed.protocol === 'rediss:' || process.env.REDIS_TLS === 'true';
+        return { url: parsed.toString(), isTls };
+    }
 
-    cacheClient.on('error', (err) => {
-        logger.error('Redis (cache) connection error:', err.message);
-    });
+    const host = process.env.REDIS_HOST ? process.env.REDIS_HOST.trim() : '127.0.0.1';
+    const isTls = process.env.REDIS_TLS === 'true';
+    const scheme = isTls ? 'rediss' : 'redis';
+    const username = process.env.REDIS_USERNAME ? encodeURIComponent(process.env.REDIS_USERNAME) : '';
+    const password = process.env.REDIS_PASSWORD ? encodeURIComponent(process.env.REDIS_PASSWORD) : '';
 
-    cacheClient.on('connect', () => {
-        logger.info('✅ Connected to Redis (cache)');
-    });
-} catch (error) {
-    logger.error('Failed to initialize Redis cache client:', error);
-    cacheClient = null;
+    let auth = '';
+    if (username && password) {
+        auth = `${username}:${password}@`;
+    } else if (password) {
+        auth = `:${password}@`;
+    }
+
+    return {
+        url: `${scheme}://${auth}${host}:${port}`,
+        isTls,
+    };
 }
 
-try {
-    bullClient = new Redis(REDIS_URL, {
-        maxRetriesPerRequest: null, // Required by BullMQ
-        retryStrategy(times) {
-            const delay = Math.min(times * 50, 2000);
-            return delay;
+const { url: REDIS_URL, isTls } = resolveRedisConfig();
+
+const baseOptions = {
+    keepAlive: 10000, // Keep managed TLS sockets alive across idle periods
+    connectTimeout: 10000,
+    enableReadyCheck: true,
+    retryStrategy(times) {
+        return Math.min(times * 100, 3000);
+    },
+    reconnectOnError(err) {
+        const msg = err && err.message ? err.message : '';
+        return msg.includes('READONLY') || msg.includes('ECONNRESET') || msg.includes('ETIMEDOUT');
+    },
+    ...(isTls
+        ? {
+            tls: {
+                rejectUnauthorized: process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false',
+            },
         }
-    });
+        : {}),
+};
 
-    bullClient.on('error', (err) => {
-        logger.error('Redis (BullMQ) connection error:', err.message);
-    });
+function createRedisClient(label, extraOptions = {}) {
+    try {
+        const client = new Redis(REDIS_URL, {
+            ...baseOptions,
+            ...extraOptions,
+        });
 
-    bullClient.on('connect', () => {
-        logger.info('✅ Connected to Redis (BullMQ)');
-    });
-} catch (error) {
-    logger.error('Failed to initialize Redis BullMQ client:', error);
-    bullClient = null;
+        client.on('error', (err) => {
+            logger.error({ err: err.message }, `Redis (${label}) connection error`);
+        });
+
+        client.on('connect', () => {
+            logger.info(`✅ Connected to Redis (${label})`);
+        });
+
+        return client;
+    } catch (error) {
+        logger.error({ err: error }, `Failed to initialize Redis (${label}) client`);
+        return null;
+    }
 }
 
-module.exports = { cacheClient, bullClient };
+const cacheClient = createRedisClient('cache', { maxRetriesPerRequest: 3 });
+const bullClient = createRedisClient('BullMQ', { maxRetriesPerRequest: null });
+
+async function closeRedisClients() {
+    const clients = [cacheClient, bullClient].filter(Boolean);
+    await Promise.all(
+        clients.map(async (c) => {
+            try {
+                if (c.status !== 'end') {
+                    await c.quit();
+                }
+            } catch (_) {
+                c.disconnect();
+            }
+        })
+    );
+}
+
+module.exports = {
+    cacheClient,
+    bullClient,
+    resolveRedisConfig,
+    createRedisClient,
+    closeRedisClients,
+};

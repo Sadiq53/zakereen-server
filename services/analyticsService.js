@@ -2,12 +2,14 @@ const Attendance = require('../models/attendance');
 const Occasions = require('../models/occassion');
 const User = require('../models/users');
 const Group = require('../models/group');
+const Tenant = require('../models/tenant');
 const mongoose = require('mongoose');
 const AppError = require('../utils/AppError');
 const cacheService = require('./cacheService');
 const { tenantQuery, tenantMatch } = require('../utils/tenantScope');
+const { gregorianToHijri } = require('../utils/hijri');
+const { DEFAULT_TIMEZONE, getDayRangeInTimezone } = require('../utils/timezone');
 
-// ─── Canonical Kalam TYPES (mirrors middlewares/validateUtils.js allowedTypes & mobile KALAM_OPTIONS) ──
 const KALAM_TYPES = [
     'dua', 'ilteja', 'madeh', 'manqabat', 'manzumaat', 'munajaat',
     'naat', 'nasheed', 'nasihat', 'noha', 'qasida', 'risa', 'salam',
@@ -15,9 +17,7 @@ const KALAM_TYPES = [
 const typeLabel = (t) => (t ? t.charAt(0).toUpperCase() + t.slice(1) : 'Unknown');
 
 const CACHE_TTL = 300; // 5 minutes
-const cacheKey = (name, tenantId) => `analytics:${name}:v1:${tenantId || 'global'}`;
 
-// ─── Party performance-score weights (documented, tunable) ────────────────────
 const PARTY_SCORE_WEIGHTS = {
     attendanceConsistency: 0.30,
     participationFrequency: 0.25,
@@ -26,7 +26,6 @@ const PARTY_SCORE_WEIGHTS = {
     memberAttendanceQuality: 0.10,
 };
 
-// ─── Recommendation-engine weights ────────────────────────────────────────────
 const SUGGESTION_WEIGHTS = {
     typeFairness: 0.35,
     participationFairness: 0.25,
@@ -34,7 +33,6 @@ const SUGGESTION_WEIGHTS = {
     recencyPenalty: 0.15,
 };
 
-// --- String matching for Kalam name clustering (kept; now cached) ---
 const normalizeString = (str) => (str ? String(str).toLowerCase().replace(/[^a-z0-9]/g, '') : '');
 const levenshteinDistance = (a, b) => {
     const matrix = [];
@@ -54,58 +52,58 @@ const calculateSimilarity = (s1n, s2n) => {
     return 1 - levenshteinDistance(s1n, s2n) / Math.max(s1n.length, s2n.length);
 };
 
-// ─── Shared analytics context ─────────────────────────────────────────────────
-// Loads exactly what every tab needs, ONCE, without pulling the full attendance
-// table into memory: ended occasions (+events), groups, tenant users, and two
-// lightweight present-count aggregations (per-user and per-occasion).
-async function buildContext(tenantId) {
-    const [occasions, groups, users, totalMembers] = await Promise.all([
-        Occasions.find(
-            tenantQuery(tenantId, { status: 'ended' }),
-            'name start_at hijri_date location locationName status events'
-        ).sort({ start_at: 1 }).lean(),
-        Group.find(tenantQuery(tenantId), '_id name admin members').lean(),
-        User.find(tenantQuery(tenantId), '_id fullname userid title belongsto role profileImage').lean(),
-        User.countDocuments(tenantQuery(tenantId)),
-    ]);
-
-    const endedIds = occasions.map((o) => o._id);
-    const [presentByOccAgg, presentByUserAgg] = endedIds.length
-        ? await Promise.all([
-            Attendance.aggregate([
-                { $match: tenantMatch(tenantId, { status: 'present', occasion: { $in: endedIds } }) },
-                { $group: { _id: '$occasion', c: { $sum: 1 } } },
-            ]),
-            Attendance.aggregate([
-                { $match: tenantMatch(tenantId, { status: 'present', occasion: { $in: endedIds } }) },
-                { $group: { _id: '$user', c: { $sum: 1 } } },
-            ]),
-        ])
-        : [[], []];
-
-    const presentCountByOccasion = new Map(presentByOccAgg.map((r) => [String(r._id), r.c]));
-    const presentCountByUser = new Map(presentByUserAgg.map((r) => [String(r._id), r.c]));
-
+function buildGroupResolver(groups) {
     const groupById = new Map();
     const groupByName = new Map();
     for (const g of groups) {
         groupById.set(String(g._id), g);
         if (g.name) groupByName.set(g.name.toLowerCase(), g);
     }
-    // events.party stores a stringified Group _id, but legacy rows may hold a name.
     const resolveGroup = (party) => {
         if (!party) return null;
         const s = String(party);
         return groupById.get(s) || groupByName.get(s.toLowerCase()) || null;
     };
+    return { groupById, groupByName, resolveGroup };
+}
 
+/**
+ * Lightweight shared context for party leaderboard and suggestions.
+ * Projects only `events.type` and `events.party` (omits ratings, images, attendees).
+ */
+async function buildPartyContext(tenantId) {
+    const [occasions, groups, users] = await Promise.all([
+        Occasions.find(
+            tenantQuery(tenantId, { status: 'ended' }),
+            '_id start_at events.type events.party'
+        ).sort({ start_at: 1 }).lean(),
+        Group.find(tenantQuery(tenantId), '_id name admin members').lean(),
+        User.find(tenantQuery(tenantId), '_id fullname').lean(),
+    ]);
+
+    const endedIds = occasions.map((o) => o._id);
+    const presentByUserAgg = endedIds.length
+        ? await Attendance.aggregate([
+            { $match: tenantMatch(tenantId, { status: 'present', occasion: { $in: endedIds } }) },
+            { $group: { _id: '$user', c: { $sum: 1 } } },
+        ])
+        : [];
+
+    const presentCountByUser = new Map(presentByUserAgg.map((r) => [String(r._id), r.c]));
+    const { resolveGroup } = buildGroupResolver(groups);
     const usersById = new Map(users.map((u) => [String(u._id), u]));
     const totalEnded = occasions.length;
     const memberRate = (userId) => (totalEnded > 0 ? (presentCountByUser.get(String(userId)) || 0) / totalEnded : 0);
 
     return {
-        tenantId, occasions, groups, users, usersById, totalMembers, totalEnded,
-        groupById, groupByName, resolveGroup, presentCountByOccasion, presentCountByUser, memberRate,
+        tenantId,
+        occasions,
+        groups,
+        users,
+        usersById,
+        totalEnded,
+        resolveGroup,
+        memberRate,
     };
 }
 
@@ -116,32 +114,37 @@ const avgRating = (rating) => {
 };
 
 // ══════════════════════════════════════════════════════════════════════════════
-// TAB 1 — Recent Miqaat snapshot (enriched overview)
+// TAB 1 — Recent Miqaat snapshot (loads ONLY the latest ended occasion)
 // ══════════════════════════════════════════════════════════════════════════════
 exports.getOverviewAnalytics = async (tenantId) => {
-    const key = cacheKey('overview', tenantId);
+    const key = await cacheService.tenantKey(tenantId, 'analytics:overview:v2');
     const cached = await cacheService.get(key);
     if (cached) return cached;
 
-    const ctx = await buildContext(tenantId);
-    if (!ctx.totalEnded) {
-        const empty = { message: 'No completed occasions found' };
-        return empty;
+    const last = await Occasions.findOne(
+        tenantQuery(tenantId, { status: 'ended' }),
+        'name start_at hijri_date location locationName status events'
+    ).sort({ start_at: -1, _id: -1 }).lean();
+
+    if (!last) {
+        return { message: 'No completed occasions found' };
     }
 
-    const last = ctx.occasions[ctx.occasions.length - 1]; // sorted asc → last = most recent
-    const presentRows = await Attendance.find(
-        tenantQuery(tenantId, { occasion: last._id, status: 'present' }), 'user'
-    ).lean();
+    const [users, groups, presentRows] = await Promise.all([
+        User.find(tenantQuery(tenantId), '_id fullname userid title belongsto').lean(),
+        Group.find(tenantQuery(tenantId), '_id name').lean(),
+        Attendance.find(tenantQuery(tenantId, { occasion: last._id, status: 'present' }), 'user').lean(),
+    ]);
+
+    const { resolveGroup } = buildGroupResolver(groups);
     const presentSet = new Set(presentRows.map((r) => String(r.user)));
 
-    const totalMembers = ctx.totalMembers;
+    const totalMembers = users.length;
     const totalAttendees = presentSet.size;
     const attendancePercentage = totalMembers > 0 ? (totalAttendees / totalMembers) * 100 : 0;
     const quality = attendancePercentage >= 80 ? 'excellent' : attendancePercentage >= 50 ? 'good' : 'low';
 
-    // Full member list for instant client-side search (name / ITS) with attended flag.
-    const attendees = ctx.users.map((u) => ({
+    const attendees = users.map((u) => ({
         userId: String(u._id),
         fullname: u.fullname || 'Member',
         userid: u.userid,
@@ -151,7 +154,7 @@ exports.getOverviewAnalytics = async (tenantId) => {
     })).sort((a, b) => (a.fullname || '').localeCompare(b.fullname || ''));
 
     const events = (last.events || []).map((e) => {
-        const g = ctx.resolveGroup(e.party);
+        const g = resolveGroup(e.party);
         const r = avgRating(e.rating);
         return {
             type: e.type || null,
@@ -168,7 +171,7 @@ exports.getOverviewAnalytics = async (tenantId) => {
             name: last.name,
             date: last.start_at,
             time: last.start_at,
-            hijriDate: last.hijri_date || null,
+            hijriDate: last.start_at ? gregorianToHijri(last.start_at) : (last.hijri_date || null),
             location: last.locationName || last.location || null,
         },
         summary: { totalMembers, totalAttendees, attendancePercentage, quality },
@@ -184,11 +187,10 @@ exports.getOverviewAnalytics = async (tenantId) => {
 // TAB 2a — Kalam analytics grouped by TYPE
 // ══════════════════════════════════════════════════════════════════════════════
 exports.getKalamAnalytics = async (tenantId) => {
-    const key = cacheKey('kalams', tenantId);
+    const key = await cacheService.tenantKey(tenantId, 'analytics:kalams:v2');
     const cached = await cacheService.get(key);
     if (cached) return cached;
 
-    // Count exact (type,name) pairs across ALL occasions in the tenant.
     const exact = await Occasions.aggregate([
         { $match: tenantMatch(tenantId) },
         { $unwind: '$events' },
@@ -196,9 +198,8 @@ exports.getKalamAnalytics = async (tenantId) => {
         { $group: { _id: { type: '$events.type', name: '$events.name' }, count: { $sum: 1 } } },
     ]);
 
-    // Cluster near-duplicate names WITHIN a type (fuzzy), then group by type.
     const SIMILARITY_THRESHOLD = 0.6;
-    const byType = new Map(); // type -> [{ name, norm, count }]
+    const byType = new Map();
     for (const item of exact) {
         if (!item._id.name) continue;
         const type = (item._id.type || 'unknown').toLowerCase();
@@ -230,20 +231,78 @@ exports.getKalamAnalytics = async (tenantId) => {
 };
 
 // ══════════════════════════════════════════════════════════════════════════════
-// TAB 2b — Attendance analytics (fixed denominator + overall + trend + ranking)
+// TAB 2b — Attendance analytics (supports optional startDate / endDate filter)
 // ══════════════════════════════════════════════════════════════════════════════
-exports.getAttendanceAnalytics = async (tenantId) => {
-    const key = cacheKey('attendance', tenantId);
+exports.getAttendanceAnalytics = async (tenantId, _user = null, startDate = null, endDate = null) => {
+    const sKey = startDate ? String(startDate).trim() : 'all';
+    const eKey = endDate ? String(endDate).trim() : 'all';
+    const key = await cacheService.tenantKey(tenantId, `analytics:attendance:v2:${sKey}:${eKey}`);
     const cached = await cacheService.get(key);
     if (cached) return cached;
 
-    const ctx = await buildContext(tenantId);
-    const totalEnded = ctx.totalEnded;
+    let dateFilter = null;
+    if (startDate || endDate) {
+        let tz = DEFAULT_TIMEZONE;
+        if (tenantId) {
+            const tenant = await Tenant.findById(tenantId).select('settings.timezone').lean();
+            tz = tenant?.settings?.timezone || DEFAULT_TIMEZONE;
+        }
+        dateFilter = {};
+        if (startDate) {
+            const rawStart = String(startDate).trim();
+            if (/^\d{4}-\d{2}-\d{2}$/.test(rawStart)) {
+                const range = getDayRangeInTimezone(rawStart, tz);
+                if (range) dateFilter.$gte = range.start;
+            } else {
+                const d = new Date(rawStart);
+                if (!isNaN(d.getTime())) dateFilter.$gte = d;
+            }
+        }
+        if (endDate) {
+            const rawEnd = String(endDate).trim();
+            if (/^\d{4}-\d{2}-\d{2}$/.test(rawEnd)) {
+                const range = getDayRangeInTimezone(rawEnd, tz);
+                if (range) dateFilter.$lt = range.end;
+            } else {
+                const d = new Date(rawEnd);
+                if (!isNaN(d.getTime())) dateFilter.$lte = d;
+            }
+        }
+        if (Object.keys(dateFilter).length === 0) dateFilter = null;
+    }
 
-    // Per-member ranking — denominator is total ELIGIBLE (ended) miqaats, not the
-    // member's own attendance-row count (the previous bug).
-    const ranked = ctx.users.map((u) => {
-        const attended = ctx.presentCountByUser.get(String(u._id)) || 0;
+    const occQuery = tenantQuery(tenantId, {
+        status: 'ended',
+        ...(dateFilter ? { start_at: dateFilter } : {}),
+    });
+
+    const [occasions, users] = await Promise.all([
+        Occasions.find(occQuery, '_id name start_at').sort({ start_at: 1 }).lean(),
+        User.find(tenantQuery(tenantId), '_id fullname userid belongsto').lean(),
+    ]);
+
+    const endedIds = occasions.map((o) => o._id);
+    const [presentByOccAgg, presentByUserAgg] = endedIds.length
+        ? await Promise.all([
+            Attendance.aggregate([
+                { $match: tenantMatch(tenantId, { status: 'present', occasion: { $in: endedIds } }) },
+                { $group: { _id: '$occasion', c: { $sum: 1 } } },
+            ]),
+            Attendance.aggregate([
+                { $match: tenantMatch(tenantId, { status: 'present', occasion: { $in: endedIds } }) },
+                { $group: { _id: '$user', c: { $sum: 1 } } },
+            ]),
+        ])
+        : [[], []];
+
+    const presentCountByOccasion = new Map(presentByOccAgg.map((r) => [String(r._id), r.c]));
+    const presentCountByUser = new Map(presentByUserAgg.map((r) => [String(r._id), r.c]));
+
+    const totalEnded = occasions.length;
+    const totalMembers = users.length;
+
+    const ranked = users.map((u) => {
+        const attended = presentCountByUser.get(String(u._id)) || 0;
         const attendancePercentage = totalEnded > 0 ? Math.min(100, (attended / totalEnded) * 100) : 0;
         return {
             userId: String(u._id),
@@ -259,31 +318,32 @@ exports.getAttendanceAnalytics = async (tenantId) => {
     const topMembers = [...ranked].sort((a, b) => b.attendancePercentage - a.attendancePercentage || b.attended - a.attended).slice(0, 10);
     const bottomMembers = [...ranked].sort((a, b) => a.attendancePercentage - b.attendancePercentage || a.attended - b.attended).slice(0, 10);
 
-    // Overall + trend (per-occasion present count / totalMembers).
     let presentSum = 0;
-    const trend = ctx.occasions.map((o) => {
-        const present = ctx.presentCountByOccasion.get(String(o._id)) || 0;
+    const trend = occasions.map((o) => {
+        const present = presentCountByOccasion.get(String(o._id)) || 0;
         presentSum += present;
         return {
             occasionId: String(o._id),
             name: o.name,
             date: o.start_at,
             present,
-            percentage: ctx.totalMembers > 0 ? (present / ctx.totalMembers) * 100 : 0,
+            percentage: totalMembers > 0 ? (present / totalMembers) * 100 : 0,
         };
     });
+
     const avgAttendancePerMiqaat = totalEnded > 0 ? presentSum / totalEnded : 0;
-    const overallAttendancePercentage = (ctx.totalMembers > 0 && totalEnded > 0)
-        ? (presentSum / (ctx.totalMembers * totalEnded)) * 100 : 0;
+    const overallAttendancePercentage = (totalMembers > 0 && totalEnded > 0)
+        ? (presentSum / (totalMembers * totalEnded)) * 100
+        : 0;
 
     const result = {
         overall: {
             totalMiqaatsHeld: totalEnded,
-            totalMembers: ctx.totalMembers,
+            totalMembers,
             avgAttendancePerMiqaat: Math.round(avgAttendancePerMiqaat * 10) / 10,
             overallAttendancePercentage,
         },
-        trend: trend.slice(-12), // last 12 for a compact sparkline
+        trend: trend.slice(-12),
         topMembers,
         bottomMembers,
     };
@@ -294,7 +354,6 @@ exports.getAttendanceAnalytics = async (tenantId) => {
 
 // ── Shared per-party aggregate used by leaderboard + suggestions ──────────────
 function computePartyStats(ctx) {
-    // partyId -> stats
     const stats = new Map();
     const ensure = (g) => {
         const id = String(g._id);
@@ -323,10 +382,8 @@ function computePartyStats(ctx) {
         });
     });
 
-    // Ensure every group appears (even with zero turns) for fair suggestions.
     ctx.groups.forEach((g) => ensure(g));
 
-    // Attendance rate per party = mean of member overall attendance rates.
     for (const s of stats.values()) {
         const rates = (s.members || []).map((m) => ctx.memberRate(m));
         s.memberAttendanceRate = rates.length ? rates.reduce((a, b) => a + b, 0) / rates.length : 0;
@@ -339,11 +396,11 @@ function computePartyStats(ctx) {
 // TAB 3 — Party performance leaderboard
 // ══════════════════════════════════════════════════════════════════════════════
 exports.getPartyAnalytics = async (tenantId) => {
-    const key = cacheKey('parties', tenantId);
+    const key = await cacheService.tenantKey(tenantId, 'analytics:parties:v2');
     const cached = await cacheService.get(key);
     if (cached) return cached;
 
-    const ctx = await buildContext(tenantId);
+    const ctx = await buildPartyContext(tenantId);
     const stats = [...computePartyStats(ctx).values()];
     const totalEnded = ctx.totalEnded || 0;
 
@@ -356,7 +413,6 @@ exports.getPartyAnalytics = async (tenantId) => {
         : 0;
 
     let parties = stats.map((s) => {
-        // Kalam-type breakdown across all 13 types (+ any others), as % of turns.
         const typeBreakdown = {};
         KALAM_TYPES.forEach((t) => { typeBreakdown[t] = 0; });
         let others = 0;
@@ -368,14 +424,15 @@ exports.getPartyAnalytics = async (tenantId) => {
 
         const participationPct = totalEnded > 0 ? (s.participationCount / totalEnded) * 100 : 0;
 
-        // ── Weighted performance score (0-100) ──
-        const attendanceConsistency = s.memberAttendanceRate; // 0..1
-        const participationFrequency = s.participationCount / maxParticipation; // 0..1
+        const attendanceConsistency = s.memberAttendanceRate;
+        const participationFrequency = s.participationCount / maxParticipation;
         const participationFairness = meanPct > 0
-            ? Math.max(0, 1 - Math.abs((participationPct / 100) - meanPct) / meanPct) : 1;
+            ? Math.max(0, 1 - Math.abs((participationPct / 100) - meanPct) / meanPct)
+            : 1;
         const kalamDiversity = s.turns > 0 ? distinctTypes / Math.min(KALAM_TYPES.length, s.turns) : 0;
         const memberAttendanceQuality = (s.members && s.members.length)
-            ? s.members.filter((m) => ctx.memberRate(m) >= tenantAvgMemberRate).length / s.members.length : 0;
+            ? s.members.filter((m) => ctx.memberRate(m) >= tenantAvgMemberRate).length / s.members.length
+            : 0;
 
         const performanceScore = 100 * (
             PARTY_SCORE_WEIGHTS.attendanceConsistency * attendanceConsistency +
@@ -416,16 +473,14 @@ exports.getPartyAnalytics = async (tenantId) => {
 };
 
 // ══════════════════════════════════════════════════════════════════════════════
-// TAB 4 — Smart recitation suggestion engine (deterministic, fair, explainable)
+// TAB 4 — Smart recitation suggestion engine
 // ══════════════════════════════════════════════════════════════════════════════
-// Heavy per-party stats for the engine — cached + bustable (independent of the
-// caller's selected types so the type filter stays a cheap in-memory step).
 async function getSuggestionStats(tenantId) {
-    const key = cacheKey('suggestions-stats', tenantId);
+    const key = await cacheService.tenantKey(tenantId, 'analytics:suggestions-stats:v2');
     const cached = await cacheService.get(key);
     if (cached) return cached;
 
-    const ctx = await buildContext(tenantId);
+    const ctx = await buildPartyContext(tenantId);
     const stats = [...computePartyStats(ctx).values()].map((s) => {
         const adminUser = ctx.usersById.get(String(s.admin));
         return {
@@ -445,7 +500,6 @@ exports.getSuggestions = async (tenantId, allowedTypes) => {
         return { suggestions: [], meta: { message: 'No parties available.' } };
     }
 
-    // Types to rotate over: caller-selected (validated) → historical → all 13.
     const valid = (allowedTypes || []).map((t) => String(t).toLowerCase()).filter((t) => KALAM_TYPES.includes(t));
     const typesUsedSet = new Set();
     stats.forEach((s) => Object.keys(s.typeCount).forEach((t) => typesUsedSet.add(t)));
@@ -474,19 +528,16 @@ exports.getSuggestions = async (tenantId, allowedTypes) => {
             - SUGGESTION_WEIGHTS.recencyPenalty * recencyPenalty;
     };
 
-    // Build all (party,type) candidates, deterministically ordered.
     const candidates = [];
     for (const s of stats) {
         for (const t of types) candidates.push({ pid: s.partyId, t, score: scoreFor(s, t) });
     }
     candidates.sort((a, b) => b.score - a.score || a.pid.localeCompare(b.pid) || a.t.localeCompare(b.t));
 
-    const statById = new Map(stats.map((s) => [s.partyId, s]));
     const assignedParties = new Set();
     const usedTypes = new Set();
-    const assignments = new Map(); // pid -> { t, score }
+    const assignments = new Map();
 
-    // Pass 1: distinct types per round (matches A→Noha / B→Madeh / C→Salam rotation).
     for (const c of candidates) {
         if (assignedParties.has(c.pid) || usedTypes.has(c.t)) continue;
         assignments.set(c.pid, { t: c.t, score: c.score });
@@ -494,7 +545,6 @@ exports.getSuggestions = async (tenantId, allowedTypes) => {
         usedTypes.add(c.t);
         if (assignedParties.size === stats.length || usedTypes.size === types.length) break;
     }
-    // Pass 2: parties still unassigned (more parties than types) — allow type reuse.
     if (assignedParties.size < stats.length) {
         for (const c of candidates) {
             if (assignedParties.has(c.pid)) continue;
@@ -546,30 +596,30 @@ exports.getSuggestions = async (tenantId, allowedTypes) => {
 };
 
 // ══════════════════════════════════════════════════════════════════════════════
-// Per-user analytics (ProfileScreen) — participation now ATTENDANCE-GATED
+// Per-user analytics (ProfileScreen)
 // ══════════════════════════════════════════════════════════════════════════════
 exports.getUserAnalytics = async (tenantId, userid) => {
     const isObjectId = mongoose.Types.ObjectId.isValid(userid);
     const query = { $or: isObjectId ? [{ _id: userid }, { userid: String(userid) }] : [{ userid: String(userid) }] };
     Object.assign(query, tenantQuery(tenantId));
 
-    const targetUser = await User.findOne(query);
+    const targetUser = await User.findOne(query).select('_id tenantId groupId belongsto').lean();
     if (!targetUser) throw new AppError('User not found', 404);
     tenantId = tenantId || targetUser.tenantId;
 
-    const totalEnded = await Occasions.countDocuments(tenantQuery(tenantId, { status: 'ended' }));
-
-    // Attendance: present rows / total eligible (ended) miqaats.
-    const totalPresent = await Attendance.countDocuments(tenantQuery(tenantId, { user: targetUser._id, status: 'present' }));
+    const [totalEnded, totalPresent] = await Promise.all([
+        Occasions.countDocuments(tenantQuery(tenantId, { status: 'ended' })),
+        Attendance.countDocuments(tenantQuery(tenantId, { user: targetUser._id, status: 'present' })),
+    ]);
     const attendancePercentage = totalEnded > 0 ? Math.min(100, (totalPresent / totalEnded) * 100) : 0;
 
-    // Participation (attendance-gated): of the ended miqaats where the member's
-    // PARTY was assigned a recitation, how many did the member ACTUALLY attend.
     let participationPercentage = 0;
     let partyOpportunities = 0;
     let attendedOpportunities = 0;
-    if (targetUser.belongsto) {
-        const group = await Group.findOne(tenantQuery(tenantId, { name: targetUser.belongsto })).lean();
+    if (targetUser.groupId || targetUser.belongsto) {
+        const group = targetUser.groupId
+            ? await Group.findById(targetUser.groupId).select('_id name').lean()
+            : await Group.findOne(tenantQuery(tenantId, { name: targetUser.belongsto })).select('_id name').lean();
         if (group) {
             const gid = String(group._id);
             const assigned = await Occasions.find(

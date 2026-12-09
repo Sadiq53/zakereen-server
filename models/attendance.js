@@ -18,6 +18,12 @@ const attendanceSchema = new mongoose.Schema({
     distanceFromOccasion: { type: Number, default: null },
     geoValidated: { type: Boolean, default: false },
     locationVerificationTimestamp: { type: Date, default: null },
+    verifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    verificationMethod: {
+        type: String,
+        enum: ['device_gps', 'groupadmin_proximity', 'admin_override', 'manual'],
+        default: 'manual',
+    },
     
     createdAt: { type: Date, default: Date.now },
     updatedAt: { type: Date, default: Date.now },

@@ -148,6 +148,37 @@ const NOTIFICATION_TEMPLATES = {
  * @param {string|null} [options.excludeUserId] - User ID to exclude (e.g., creator)
  * @param {string[]} [options.tokens] - Explicit token list (overrides tenant lookup)
  */
+async function streamTenantTokensAndNotify(tenantId, excludeUserId, title, body, dataPayload) {
+    const query = {
+        tenantId,
+        fcmTokens: { $exists: true, $ne: [] },
+    };
+    if (excludeUserId) {
+        query._id = { $ne: excludeUserId };
+    }
+
+    const cursor = userClient.find(query, { fcmTokens: 1 }).lean().cursor({ batchSize: 500 });
+    let buffer = [];
+    let totalTokens = 0;
+
+    for await (const user of cursor) {
+        if (!Array.isArray(user.fcmTokens) || user.fcmTokens.length === 0) continue;
+        for (const t of user.fcmTokens) {
+            buffer.push(t);
+            totalTokens++;
+            if (buffer.length >= 500) {
+                await sendMulticastNotification(buffer, title, body, dataPayload);
+                buffer = [];
+            }
+        }
+    }
+
+    if (buffer.length > 0) {
+        await sendMulticastNotification(buffer, title, body, dataPayload);
+    }
+    return totalTokens;
+}
+
 async function dispatchNotification(eventType, occasion, options = {}) {
     const template = NOTIFICATION_TEMPLATES[eventType];
     if (!template) {
@@ -163,20 +194,29 @@ async function dispatchNotification(eventType, occasion, options = {}) {
     });
 
     try {
-        let tokens = options.tokens || [];
-
-        // If no explicit tokens provided, fetch all tokens for this tenant
-        if (tokens.length === 0 && occasion.tenantId) {
-            tokens = await getTenantTokens(occasion.tenantId, options.excludeUserId || null);
-        }
-
-        if (tokens.length === 0) {
-            logger.info(`FCM: No tokens found for ${eventType}, skipping.`);
+        if (options.tokens && options.tokens.length > 0) {
+            await sendMulticastNotification(options.tokens, title, body, dataPayload);
+            logger.info(`FCM: Dispatched ${eventType} for occasion "${occasion.name}" to ${options.tokens.length} tokens`);
             return;
         }
 
-        await sendMulticastNotification(tokens, title, body, dataPayload);
-        logger.info(`FCM: Dispatched ${eventType} for occasion "${occasion.name}" to ${tokens.length} tokens`);
+        if (!occasion.tenantId) {
+            logger.info(`FCM: No tenantId or tokens for ${eventType}, skipping.`);
+            return;
+        }
+
+        const total = await streamTenantTokensAndNotify(
+            occasion.tenantId,
+            options.excludeUserId || null,
+            title,
+            body,
+            dataPayload
+        );
+        if (total === 0) {
+            logger.info(`FCM: No tokens found for ${eventType}, skipping.`);
+        } else {
+            logger.info(`FCM: Dispatched ${eventType} for occasion "${occasion.name}" to ${total} tokens`);
+        }
     } catch (error) {
         logger.error(`FCM: Failed to dispatch ${eventType}:`, error);
     }
@@ -187,5 +227,6 @@ module.exports = {
     getTenantTokens,
     sendMulticastNotification,
     dispatchNotification,
+    streamTenantTokensAndNotify,
     NOTIFICATION_TEMPLATES,
 };

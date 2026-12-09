@@ -12,12 +12,11 @@ exports.getLocations = asyncHandler(async (req, res) => {
 // POST /locations
 exports.createLocation = asyncHandler(async (req, res) => {
     const { name, address, latitude, longitude } = req.body;
-    
-    if (!name || latitude == null || longitude == null) {
-        throw new AppError('Name, latitude, and longitude are required', 400);
-    }
-
     const targetTenantId = resolveWriteTenant(req);
+
+    if (!targetTenantId) {
+        throw new AppError('Tenant ID is required to create a saved location.', 400);
+    }
 
     const location = await SavedLocation.create({
         tenantId: targetTenantId,
@@ -25,7 +24,7 @@ exports.createLocation = asyncHandler(async (req, res) => {
         address,
         latitude,
         longitude,
-        createdBy: req.user._id
+        createdBy: req.user._id,
     });
 
     res.status(201).json(location);
@@ -34,8 +33,8 @@ exports.createLocation = asyncHandler(async (req, res) => {
 // DELETE /locations/:id
 exports.deleteLocation = asyncHandler(async (req, res) => {
     const { id } = req.params;
-    const deleted = await SavedLocation.findOneAndDelete({ _id: id, tenantId: req.tenantId });
-    
+    const deleted = await SavedLocation.findOneAndDelete(tenantQuery(req.tenantId, { _id: id }));
+
     if (!deleted) {
         throw new AppError('Saved location not found', 404);
     }

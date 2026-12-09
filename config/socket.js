@@ -1,6 +1,7 @@
 const socketIO = require('socket.io');
 const jwt = require('jsonwebtoken');
 const AnnouncementGroup = require('../models/announcementGroup');
+const Tenant = require('../models/tenant');
 const mongoose = require('mongoose');
 const logger = require('../utils/logger');
 
@@ -8,20 +9,41 @@ let io;
 
 const initializeSocket = (server) => {
     const allowedOrigins = process.env.ALLOWED_ORIGINS
-        ? process.env.ALLOWED_ORIGINS.split(',')
+        ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
         : ['http://localhost:3000', 'http://localhost:3001'];
 
     io = socketIO(server, {
         cors: {
             origin: allowedOrigins,
-            methods: ["GET", "POST"]
-        }
+            methods: ['GET', 'POST'],
+            allowedHeaders: [
+                'Content-Type',
+                'Authorization',
+                'X-Tenant-Id',
+                'ngrok-skip-browser-warning',
+                'Cache-Control',
+                'Pragma',
+            ],
+            credentials: true,
+        },
     });
 
-    // ── Authentication Middleware ─────────────────────────────────────────────
-    // Every connecting client MUST provide a valid JWT in handshake.auth.token.
-    // This runs before any event handlers are attached.
-    io.use((socket, next) => {
+    // Optional Redis adapter hook when @socket.io/redis-adapter is installed for horizontal scaling
+    try {
+        const { createAdapter } = require('@socket.io/redis-adapter');
+        const { createRedisClient } = require('./redis');
+        const pubClient = createRedisClient('socket-pub', { maxRetriesPerRequest: null });
+        const subClient = createRedisClient('socket-sub', { maxRetriesPerRequest: null });
+        if (pubClient && subClient) {
+            io.adapter(createAdapter(pubClient, subClient));
+            logger.info('Socket.IO Redis adapter enabled');
+        }
+    } catch (_) {
+        // Optional dependency not installed; single-node in-memory adapter active
+    }
+
+    // ── Authentication & Active-Tenant Middleware ─────────────────────────────
+    io.use(async (socket, next) => {
         const token = socket.handshake.auth?.token;
 
         if (!token) {
@@ -30,7 +52,16 @@ const initializeSocket = (server) => {
 
         try {
             const decoded = jwt.verify(token, process.env.JWT_SECRET);
-            // Attach minimal user context to the socket for authorization checks
+            if (decoded.role !== 'rootadmin') {
+                if (!decoded.tenantId) {
+                    return next(new Error('Authentication failed: user has no tenant'));
+                }
+                const tenant = await Tenant.findById(decoded.tenantId).select('status').lean();
+                if (!tenant || tenant.status !== 'active') {
+                    return next(new Error('Authentication failed: organization is suspended or inactive'));
+                }
+            }
+
             socket.user = {
                 _id: decoded._id || decoded.sub,
                 userid: decoded.userid,
@@ -47,9 +78,6 @@ const initializeSocket = (server) => {
     io.on('connection', (socket) => {
         logger.info({ socketId: socket.id, userId: socket.user?._id, tenantId: socket.user?.tenantId }, 'Socket connected');
 
-        // ── Join Tenant Room ─────────────────────────────────────────────────
-        // Only allow joining the tenant room that matches the user's JWT tenantId,
-        // or allow rootadmin to join any tenant room.
         socket.on('joinTenant', (tenantId) => {
             if (!tenantId) return;
 
@@ -64,19 +92,23 @@ const initializeSocket = (server) => {
             }
         });
 
-        // ── Join Announcement Group Room ─────────────────────────────────────
-        // Verify the user has access to the group before allowing them to join.
         socket.on('joinAnnouncementGroup', async (groupId) => {
             if (!groupId) return;
 
             try {
-                // Validate that groupId is a valid ObjectId format
                 if (!mongoose.Types.ObjectId.isValid(groupId)) {
                     return socket.emit('error', { message: 'Invalid group ID' });
                 }
 
+                if (socket.user.tenantId) {
+                    const tenant = await Tenant.findById(socket.user.tenantId).select('settings').lean();
+                    if (tenant?.settings?.announcementEnabled === false) {
+                        return socket.emit('error', { message: 'Announcement service is disabled for your Jamaat' });
+                    }
+                }
+
                 const group = await AnnouncementGroup.findById(groupId)
-                    .select('type tenantId members')
+                    .select('type tenantId members admins')
                     .lean();
 
                 if (!group) {
@@ -87,22 +119,17 @@ const initializeSocket = (server) => {
                 let authorized = false;
 
                 if (isRootAdmin) {
-                    // rootadmin can join any group
                     authorized = true;
                 } else if (group.type === 'global_jamiat') {
-                    // All authenticated users can join global groups
                     authorized = true;
                 } else if (group.type === 'tenant_jamaat') {
-                    // Must belong to the same tenant
                     authorized = socket.user.tenantId &&
                         group.tenantId &&
                         socket.user.tenantId.toString() === group.tenantId.toString();
                 } else if (group.type === 'custom') {
-                    // Must be a member of the custom group
                     const userId = socket.user._id?.toString();
-                    authorized = group.members?.some(
-                        (memberId) => memberId.toString() === userId
-                    );
+                    authorized = group.members?.some((m) => m.toString() === userId)
+                        || group.admins?.some((a) => a.toString() === userId);
                 }
 
                 if (authorized) {
@@ -116,7 +143,6 @@ const initializeSocket = (server) => {
             }
         });
 
-        // ── Leave Announcement Group Room ────────────────────────────────────
         socket.on('leaveAnnouncementGroup', (groupId) => {
             if (groupId) {
                 socket.leave(`announcement:${groupId}`);
@@ -138,8 +164,16 @@ const getIO = () => {
     return io;
 };
 
+const closeSocket = async () => {
+    if (!io) return;
+    await new Promise((resolve) => {
+        io.close(() => resolve());
+    });
+    io = null;
+};
+
 module.exports = {
     initializeSocket,
-    getIO
+    getIO,
+    closeSocket,
 };
- 
