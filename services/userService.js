@@ -112,7 +112,7 @@ exports.fetchPaginatedUsers = async (tenantId, options) => {
     const countResult = await userClient.aggregate(countPipeline);
     const totalCount = countResult.length > 0 ? countResult[0].total : 0;
 
-    pipeline.push({ $skip: skip }, { $limit: limit });
+    pipeline.push({ $skip: skip }, { $limit: limit }, { $project: { userpass: 0, fcmTokens: 0 } });
     
     // Add populate-like lookup for belongsto if needed, but we keep it fast
     const users = await userClient.aggregate(pipeline);

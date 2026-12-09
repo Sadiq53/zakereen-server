@@ -28,16 +28,22 @@ const logger = require('./utils/logger');
 const app = express();
 
 // Trust proxy (required when behind ngrok, nginx, Render, or any reverse proxy)
-app.set('trust proxy', 1);
+const trustProxyHops =
+    process.env.TRUST_PROXY !== undefined && Number.isInteger(Number(process.env.TRUST_PROXY)) && Number(process.env.TRUST_PROXY) >= 0
+        ? Number(process.env.TRUST_PROXY)
+        : 1;
+app.set('trust proxy', trustProxyHops);
 
 // Initialize Request Context (AsyncLocalStorage)
 app.use(requestContextMiddleware);
+
+const PROBE_PATHS = new Set(['/', '/api/v1/health', '/api/v1/health/liveness']);
 
 // Initialize HTTP request logging
 app.use(pinoHttp({
     logger,
     autoLogging: {
-        ignore: (req) => req.url === '/api/v1/health',
+        ignore: (req) => PROBE_PATHS.has(req.url),
     },
     customLogLevel: function (req, res, err) {
         if (res.statusCode >= 500 || err) return 'error';
@@ -88,6 +94,7 @@ const limiter = rateLimit({
     max: 300,
     standardHeaders: true,
     legacyHeaders: false,
+    skip: (req) => PROBE_PATHS.has(req.path),
     message: { success: false, error: 'Too many requests from this IP, please try again after 5 minutes' },
 });
 

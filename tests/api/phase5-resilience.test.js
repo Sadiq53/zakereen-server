@@ -28,7 +28,11 @@ test('unknown routes return structured JSON 404 instead of HTML', async () => {
     assert.match(res.body.error, /Route not found/);
 });
 
-test('health liveness and readiness endpoints respond 200', async () => {
+test('health liveness, readiness, and root probe endpoints respond 200', async () => {
+    const rootGet = await api.get('/');
+    assert.equal(rootGet.status, 200);
+    assert.equal(rootGet.body.status, 'OK');
+
     const live = await api.get('/api/v1/health/liveness');
     assert.equal(live.status, 200);
     assert.equal(live.body.status, 'OK');

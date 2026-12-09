@@ -1,5 +1,10 @@
 const routes = require('express').Router()
 
+// Root health probe for platform / uptime GET & HEAD checks (e.g. Render)
+routes.get('/', (req, res) => {
+    res.status(200).json({ status: 'OK', service: 'zakereen-server' });
+});
+
 // routes.use('/api/v1', require('../controllers/AdminController'));
 routes.use('/api/v1/health', require('../routes/healthRoutes'));
 routes.use('/api/v1/users', require('../routes/userRoutes'));
