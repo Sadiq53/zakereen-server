@@ -9,6 +9,15 @@ const { hashPassword } = require('../middlewares/auth');
 const cacheService = require('./cacheService');
 const { getIO } = require('../config/socket');
 const logger = require('../utils/logger');
+const {
+    ensureTenantJamaatGroup,
+    prepareAnnouncementSyncForTenants,
+    syncUsersInTransaction,
+    removeUserFromStaleTenantGroups,
+    syncTenantRename,
+    handleTenantSoftDeleted,
+    handleTenantReactivated,
+} = require('./announcementSyncService');
 
 async function emitGlobalTenantUpdate() {
     try {
@@ -26,7 +35,7 @@ async function emitGlobalTenantUpdate() {
 /**
  * Create a new tenant.
  */
-exports.createTenant = async (data) => {
+exports.createTenant = async (data, creator = null) => {
     const { name, slug, address, contactEmail, contactPhone, maxUsers, settings } = data;
 
     const existing = await Tenant.findOne({ slug });
@@ -46,6 +55,10 @@ exports.createTenant = async (data) => {
     });
 
     await tenant.save();
+    await ensureTenantJamaatGroup(tenant, {
+        actorId: creator?._id || null,
+        ensureGlobal: true,
+    });
     emitGlobalTenantUpdate();
     return tenant;
 };
@@ -61,6 +74,7 @@ exports.assignCoordinator = async (tenantId, coordinatorData) => {
     const { userid, fullname, phone, email, address } = coordinatorData;
 
     let user = await User.findOne({ userid });
+    const prevTenantId = user ? user.tenantId : null;
 
     if (user) {
         // If the user is a rootadmin, we don't modify their role or tenantId, 
@@ -96,6 +110,19 @@ exports.assignCoordinator = async (tenantId, coordinatorData) => {
     tenant.status = 'active';
     await tenant.save();
 
+    await prepareAnnouncementSyncForTenants([tenant._id], user._id);
+    if (prevTenantId && String(prevTenantId) !== String(tenant._id)) {
+        await removeUserFromStaleTenantGroups(user._id, tenant._id);
+    }
+    const previousTenantIdsByUser =
+        prevTenantId && String(prevTenantId) !== String(tenant._id)
+            ? new Map([[user._id.toString(), prevTenantId]])
+            : null;
+    await syncUsersInTransaction([user], {
+        previousTenantIdsByUser,
+        removeFromOldCustomGroups: user.role !== 'rootadmin',
+    });
+
     emitGlobalTenantUpdate();
     return { tenant, coordinator: user };
 };
@@ -123,6 +150,7 @@ exports.getTenantById = async (id) => {
 exports.updateTenant = async (id, data) => {
     const tenant = await Tenant.findById(id);
     if (!tenant) throw new AppError('Tenant not found.', 404);
+    const previousName = tenant.name;
 
     const allowedFields = ['name', 'address', 'contactEmail', 'contactPhone', 'maxUsers', 'settings'];
     for (const field of allowedFields) {
@@ -132,6 +160,7 @@ exports.updateTenant = async (id, data) => {
     }
 
     await tenant.save();
+    await syncTenantRename(tenant, previousName);
     emitGlobalTenantUpdate();
     return tenant;
 };
@@ -166,6 +195,7 @@ exports.reactivateTenant = async (id) => {
     tenant.suspendedAt = null;
     tenant.suspendReason = '';
     await tenant.save();
+    await handleTenantReactivated(tenant);
     emitGlobalTenantUpdate();
     return tenant;
 };
@@ -180,6 +210,7 @@ exports.deleteTenant = async (id) => {
     tenant.status = 'deleted';
     tenant.deletedAt = new Date();
     await tenant.save();
+    await handleTenantSoftDeleted(tenant._id);
     return tenant;
 };
 

@@ -12,6 +12,11 @@ const { tenantQuery, tenantMatch } = require('../utils/tenantScope');
 const { resolveUserGroup, sameGroup } = require('../utils/resolveUserGroup');
 const { escapeRegex } = require('../utils/regexUtils');
 const { withTransaction, sessionOpts } = require('../utils/withTransaction');
+const {
+    prepareAnnouncementSyncForTenants,
+    syncUsersInTransaction,
+    removeUserFromAnnouncementGroups,
+} = require('./announcementSyncService');
 
 exports.getMe = async (user) => {
     return user;
@@ -236,6 +241,8 @@ exports.deleteUser = async (id, replacementAdminId, creator) => {
             }
         }
 
+        await removeUserFromAnnouncementGroups(objId, session);
+
         const deletionResult = await userClient.deleteOne({ _id: objId }, opts);
         if (deletionResult.deletedCount === 0) {
             throw new AppError("Failed to delete user.", 500);
@@ -385,6 +392,7 @@ exports.createUser = async (creator, userData) => {
     }
 
     const hashedPass = await hashPassword(String(userid));
+    await prepareAnnouncementSyncForTenants(tenantId ? [tenantId] : [], creator?._id);
 
     const { newUser, targetGroupId } = await withTransaction(async (session) => {
         const opts = sessionOpts(session);
@@ -407,6 +415,7 @@ exports.createUser = async (creator, userData) => {
         });
 
         await userDoc.save(opts);
+        await syncUsersInTransaction([userDoc], { session });
 
         if (targetGroup && role !== 'member') {
             const groupAdminData = targetGroup.admin
@@ -551,6 +560,11 @@ exports.updateUser = async (updater, userid, updatePayload) => {
         ? await hashPassword(adminNewPassword.trim())
         : null;
 
+    await prepareAnnouncementSyncForTenants(
+        userToUpdate.tenantId ? [userToUpdate.tenantId] : [],
+        updater?._id
+    );
+
     const { savedUser, unsetAdminGroupId } = await withTransaction(async (session) => {
         const opts = sessionOpts(session);
         const target = await userClient.findOne(query).session(session);
@@ -591,6 +605,10 @@ exports.updateUser = async (updater, userid, updatePayload) => {
         Object.assign(target, nextPayload);
         target.updatedat = Date.now();
         await target.save(opts);
+        await syncUsersInTransaction([target], {
+            session,
+            reconcileTenantAdmins: updatePayload.role !== undefined,
+        });
 
         let clearedGroupId = null;
         if (nextPayload.role === 'member' && oldRole === 'groupadmin' && (target.groupId || target.belongsto)) {
@@ -727,6 +745,8 @@ exports.transferJamaat = async (caller, idOrUserid, newTenantId, newPartyName, n
         throw new AppError('Only the root admin can transfer users between Jamaats.', 403);
     }
 
+    await prepareAnnouncementSyncForTenants([newTenantId], caller?._id);
+
     const { user, newGroup, oldTenantId, detachResult } = await withTransaction(async (session) => {
         const opts = sessionOpts(session);
         const userDoc = mongoose.Types.ObjectId.isValid(idOrUserid)
@@ -770,6 +790,15 @@ exports.transferJamaat = async (caller, idOrUserid, newTenantId, newPartyName, n
         if (userDoc.role === 'groupadmin') userDoc.role = 'member';
         userDoc.updatedat = new Date();
         await userDoc.save(opts);
+
+        await syncUsersInTransaction([userDoc], {
+            session,
+            previousTenantIdsByUser: prevTenantId
+                ? new Map([[userDoc._id.toString(), prevTenantId]])
+                : null,
+            removeFromOldCustomGroups: userDoc.role !== 'rootadmin',
+            reconcileTenantAdmins: true,
+        });
 
         return { user: userDoc, newGroup: targetGroup, oldTenantId: prevTenantId, detachResult: detached };
     });
@@ -881,6 +910,7 @@ exports.bulkInsertUsers = async (caller, usersArray) => {
     }
 
     const tenantIds = Array.from(new Set(validUsers.map((u) => String(u.targetTenantId))));
+    await prepareAnnouncementSyncForTenants(tenantIds, caller?._id);
 
     // 3. Build & execute DB writes atomically inside a transaction
     const finalCounts = await withTransaction(async (session) => {
@@ -899,6 +929,7 @@ exports.bulkInsertUsers = async (caller, usersArray) => {
 
         const bulkUserOps = [];
         const groupUpdates = new Map();
+        const syncedAnnouncementUsers = [];
         let successCount = 0;
         let updatedCount = 0;
 
@@ -964,6 +995,12 @@ exports.bulkInsertUsers = async (caller, usersArray) => {
                     }
                 }
 
+                syncedAnnouncementUsers.push({
+                    _id: existingUser._id,
+                    tenantId: existingUser.tenantId || u.targetTenantId,
+                    role: finalRole,
+                });
+
                 updatedCount++;
             } else {
                 const newUser_id = new mongoose.Types.ObjectId();
@@ -1008,6 +1045,12 @@ exports.bulkInsertUsers = async (caller, usersArray) => {
                     groupObj.members.push(String(newUser_id));
                 }
 
+                syncedAnnouncementUsers.push({
+                    _id: newUser_id,
+                    tenantId: u.targetTenantId,
+                    role: finalRole,
+                });
+
                 successCount++;
             }
         }
@@ -1027,6 +1070,7 @@ exports.bulkInsertUsers = async (caller, usersArray) => {
         }
 
         await Promise.all(groupSavePromises);
+        await syncUsersInTransaction(syncedAnnouncementUsers, { session });
         return { successCount, updatedCount };
     });
 

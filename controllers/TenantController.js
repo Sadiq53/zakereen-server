@@ -4,7 +4,7 @@ const Tenant = require('../models/tenant');
 const { escapeRegex } = require('../utils/regexUtils');
 
 exports.createTenant = asyncHandler(async (req, res) => {
-    const tenant = await tenantService.createTenant(req.body);
+    const tenant = await tenantService.createTenant(req.body, req.user);
     res.status(201).json({ success: true, data: tenant });
 });
 

@@ -6,6 +6,10 @@ const { emitGroupCreated, emitGroupUpdated, emitGroupDeleted, emitUserUpdated } 
 const { tenantQuery } = require('../utils/tenantScope');
 const { resolveUserGroup } = require('../utils/resolveUserGroup');
 const { withTransaction, sessionOpts } = require('../utils/withTransaction');
+const {
+    prepareAnnouncementSyncForTenants,
+    syncUsersInTransaction,
+} = require('./announcementSyncService');
 
 exports.getAllGroups = async (tenantId) => {
     const query = tenantQuery(tenantId);
@@ -28,6 +32,7 @@ exports.createGroup = async (tenantId, name, adminId, userDetails) => {
 
     // Hash password outside the transaction so bcrypt CPU work never holds DB locks
     const preHashedPass = userDetails ? await hashPassword(String(userDetails.userid)) : null;
+    await prepareAnnouncementSyncForTenants(tenantId ? [tenantId] : [], adminId || null);
 
     const { newGroup, createdUser } = await withTransaction(async (session) => {
         const opts = sessionOpts(session);
@@ -87,6 +92,7 @@ exports.createGroup = async (tenantId, name, adminId, userDetails) => {
         if (userDoc) {
             userDoc.groupId = groupDoc._id;
             await userDoc.save(opts);
+            await syncUsersInTransaction([userDoc], { session });
         }
 
         return { newGroup: groupDoc, createdUser: userDoc };

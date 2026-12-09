@@ -1,4 +1,5 @@
 const AnnouncementGroup = require('../models/announcementGroup');
+const Tenant = require('../models/tenant');
 const User = require('../models/users');
 const { sendMulticastNotification, buildDataPayload } = require('../utils/fcmUtils');
 const mongoose = require('mongoose');
@@ -26,8 +27,32 @@ async function processAnnouncementNotification(job) {
         };
 
         if (group.type === 'tenant_jamaat' && group.tenantId) {
+            const tenant = await Tenant.findById(group.tenantId)
+                .select('status settings.announcementEnabled')
+                .lean();
+            if (!tenant || tenant.status !== 'active' || tenant.settings?.announcementEnabled === false) {
+                logger.info({ groupName, groupId }, 'Announcement tenant inactive or disabled, skipping push');
+                return;
+            }
             query.tenantId = group.tenantId;
-        } else if (group.type === 'custom' && group.members && group.members.length > 0) {
+        } else if (group.type === 'global_jamiat') {
+            const enabledTenants = await Tenant.find(
+                { status: 'active', 'settings.announcementEnabled': { $ne: false } },
+                '_id'
+            ).lean();
+            const enabledTenantIds = enabledTenants.map((t) => t._id);
+            query.$or = [
+                { tenantId: { $in: enabledTenantIds } },
+                { tenantId: null, role: 'rootadmin' },
+            ];
+            if (Array.isArray(group.members) && group.members.length > 0) {
+                query._id = { $ne: senderObjectId, $in: group.members };
+            }
+        } else if (group.type === 'custom') {
+            if (!Array.isArray(group.members) || group.members.length === 0) {
+                logger.info({ groupName, groupId }, 'Custom group has no members, skipping push');
+                return;
+            }
             query._id = { $ne: senderObjectId, $in: group.members };
         }
 

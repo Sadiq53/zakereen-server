@@ -15,7 +15,9 @@ const announcementGroupSchema = new mongoose.Schema(
             ref: 'Tenant',
             default: null, // Null for 'global_jamiat'
         },
-        // For custom groups, explicitly store members.
+        // Enrolled Jamaat tenants (tracked primarily on 'global_jamiat')
+        tenants: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Tenant' }],
+        // Users who belong to this group (kept in sync across global_jamiat, tenant_jamaat, and custom)
         members: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
         // Users who can manage this group (add/remove members, change settings)
         admins: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
@@ -39,13 +41,31 @@ const announcementGroupSchema = new mongoose.Schema(
     { timestamps: true }
 );
 
-// Indexes for high-performance querying
-// 1. Find a specific tenant's jamaat group quickly
-announcementGroupSchema.index({ tenantId: 1, type: 1 });
-// 2. Find global groups quickly
-announcementGroupSchema.index({ type: 1 });
-// 3. Find custom groups a user is a member of
+// Indexes for integrity and high-performance querying
+// 1. Guarantee at most one singleton global_jamiat group across the platform
+announcementGroupSchema.index(
+    { type: 1 },
+    {
+        unique: true,
+        partialFilterExpression: { type: 'global_jamiat' },
+        name: 'unique_global_jamiat',
+    }
+);
+// 2. Guarantee at most one tenant_jamaat announcement group per Jamaat tenant
+announcementGroupSchema.index(
+    { tenantId: 1, type: 1 },
+    {
+        unique: true,
+        partialFilterExpression: { type: 'tenant_jamaat' },
+        name: 'unique_tenant_jamaat_per_tenant',
+    }
+);
+// 3. Query by type + tenant across global, tenant, and custom channels
+announcementGroupSchema.index({ type: 1, tenantId: 1 });
+// 4. Find groups a user or tenant is enrolled in
 announcementGroupSchema.index({ members: 1 });
+announcementGroupSchema.index({ admins: 1 });
+announcementGroupSchema.index({ tenants: 1 });
 
 const cacheBuster = require('../utils/cacheBuster');
 announcementGroupSchema.plugin(cacheBuster);

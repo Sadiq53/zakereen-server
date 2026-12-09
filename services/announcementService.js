@@ -359,7 +359,7 @@ class AnnouncementService {
         const group = await AnnouncementGroup.findById(groupId)
             .populate('admins', 'fullname profileImage role title belongsto')
             .populate('allowedSenders', 'fullname profileImage role title belongsto')
-            .populate('members', 'fullname profileImage role title belongsto')
+            .populate('tenants', 'name slug status')
             .populate('createdBy', 'fullname profileImage role')
             .populate({
                 path: 'pinnedMessage.messageId',
@@ -370,28 +370,57 @@ class AnnouncementService {
 
         if (!group) throw new AppError('Group not found', 404);
 
-        let resolvedMembers = group.members || [];
-        let memberCount = resolvedMembers.length;
+        let resolvedMembers = [];
+        let memberCount = 0;
 
         if (group.type === 'global_jamiat') {
+            const activeTenants = await Tenant.find({ status: { $ne: 'deleted' } }, '_id').lean();
+            const activeTenantIds = activeTenants.map((t) => t._id);
+            const scopeFilter = {
+                $or: [
+                    { tenantId: null },
+                    ...(activeTenantIds.length > 0 ? [{ tenantId: { $in: activeTenantIds } }] : []),
+                ],
+            };
+            const memberFilter = Array.isArray(group.members) && group.members.length > 0
+                ? { _id: { $in: group.members }, ...scopeFilter }
+                : scopeFilter;
+
             [resolvedMembers, memberCount] = await Promise.all([
-                User.find({}, 'fullname profileImage role title belongsto')
+                User.find(memberFilter, 'fullname profileImage role title belongsto')
                     .sort({ fullname: 1 })
                     .limit(MAX_RESOLVED_MEMBERS)
                     .lean(),
-                User.countDocuments({}),
+                User.countDocuments(memberFilter),
             ]);
         } else if (group.type === 'tenant_jamaat' && group.tenantId) {
+            const memberFilter = Array.isArray(group.members) && group.members.length > 0
+                ? { _id: { $in: group.members }, tenantId: group.tenantId }
+                : { tenantId: group.tenantId };
+
             [resolvedMembers, memberCount] = await Promise.all([
-                User.find({ tenantId: group.tenantId }, 'fullname profileImage role title belongsto')
+                User.find(memberFilter, 'fullname profileImage role title belongsto')
                     .sort({ fullname: 1 })
                     .limit(MAX_RESOLVED_MEMBERS)
                     .lean(),
-                User.countDocuments({ tenantId: group.tenantId }),
+                User.countDocuments(memberFilter),
             ]);
+        } else {
+            const customIds = Array.isArray(group.members) ? group.members : [];
+            if (customIds.length > 0) {
+                [resolvedMembers, memberCount] = await Promise.all([
+                    User.find({ _id: { $in: customIds } }, 'fullname profileImage role title belongsto')
+                        .sort({ fullname: 1 })
+                        .limit(MAX_RESOLVED_MEMBERS)
+                        .lean(),
+                    User.countDocuments({ _id: { $in: customIds } }),
+                ]);
+            }
+            group.members = resolvedMembers;
         }
 
-        return { ...group, resolvedMembers, memberCount };
+        const enrolledTenantsCount = Array.isArray(group.tenants) ? group.tenants.length : 0;
+        return { ...group, resolvedMembers, memberCount, enrolledTenantsCount };
     }
 
     /**

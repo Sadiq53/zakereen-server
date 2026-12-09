@@ -1,77 +1,122 @@
-require('dotenv').config();
-const mongoose = require('mongoose');
-const Tenant = require('../models/tenant');
-const User = require('../models/users');
-const AnnouncementGroup = require('../models/announcementGroup');
+/**
+ * Idempotent CLI reconciliation & backfill script for Global Jamiat and
+ * per-Tenant Jamaat announcement groups.
+ *
+ * Uses the exact same reconciliation engine as application runtime
+ * (`services/announcementSyncService.js`) so DB groups, enrolled Jamaat
+ * tenants, admins, members, and partial unique indexes remain consistent.
+ *
+ * Usage:
+ *   node scripts/seedAnnouncements.js                      # dry-run against .env
+ *   node scripts/seedAnnouncements.js --env=.env.prod      # dry-run against .env.prod
+ *   node scripts/seedAnnouncements.js --env=.env.prod --apply
+ */
 
-async function seed() {
+const path = require('path');
+const dotenv = require('dotenv');
+
+function parseArgs(argv) {
+    const args = {
+        apply: false,
+        envFile: '.env',
+        noPrune: false,
+        normalizeNames: false,
+    };
+    for (const raw of argv) {
+        if (raw === '--apply') args.apply = true;
+        else if (raw === '--no-prune') args.noPrune = true;
+        else if (raw === '--normalize-names') args.normalizeNames = true;
+        else if (raw.startsWith('--env=')) args.envFile = raw.slice('--env='.length);
+    }
+    return args;
+}
+
+async function run() {
+    const args = parseArgs(process.argv.slice(2));
+    const envPath = path.resolve(__dirname, '..', args.envFile);
+
+    // Load target env BEFORE requiring config/dataBase.js or Mongoose models
+    // so connectDB() targets the requested environment (e.g. .env.prod).
+    const parsed = dotenv.config({ path: envPath, override: true });
+    if (parsed.error) {
+        throw new Error(`Failed to load env file at ${envPath}: ${parsed.error.message}`);
+    }
+
+    const dbName = (process.env.MONGODB_DATABASE || '').trim();
+    if (!dbName) {
+        throw new Error('MONGODB_DATABASE is not configured in target env file');
+    }
+
+    const mongoose = require('mongoose');
+    const { connectDB } = require('../config/dataBase');
+    await connectDB(dbName);
+
     try {
-        // Mongoose connection is handled automatically by require('../models/...')
-        // We just need to wait a tiny bit to ensure it is connected, but actually mongoose queues operations.
-        console.log('Using active database connection from config/dataBase.js...');
+        const { reconcileAllAnnouncementGroups } = require('../services/announcementSyncService');
+        const AnnouncementGroup = require('../models/announcementGroup');
+        const Tenant = require('../models/tenant');
 
-        // 1. Find a rootadmin to act as the creator of default groups
-        const rootAdmin = await User.findOne({ role: 'rootadmin' });
-        if (!rootAdmin) {
-            console.error('No rootadmin found. Please create a rootadmin user first.');
-            process.exit(1);
-        }
-        console.log(`Using rootadmin ${rootAdmin._id} as creator.`);
-
-        // 2. Ensure Global Jamiat group exists
-        const globalJamiat = await AnnouncementGroup.findOneAndUpdate(
-            { type: 'global_jamiat' },
-            {
-                $setOnInsert: {
-                    name: 'Indore Jamiat',
-                    description: 'Official announcements for all Jamaat members across the Jamiat.',
-                    type: 'global_jamiat',
-                    tenantId: null,
-                    isReadOnly: true,
-                    createdBy: rootAdmin._id,
-                    admins: [rootAdmin._id],
-                }
-            },
-            { upsert: true, new: true }
+        console.log(
+            `Mode: ${args.apply ? 'APPLY' : 'DRY-RUN'} | env="${args.envFile}" | db="${mongoose.connection.name}"`
         );
-        console.log(`Global Jamiat Group verified/created: ${globalJamiat._id}`);
 
-        // 3. Ensure a Jamaat group exists for every tenant
-        const tenants = await Tenant.find({});
-        console.log(`Found ${tenants.length} tenants. Verifying Jamaat groups...`);
+        const report = await reconcileAllAnnouncementGroups({
+            dryRun: !args.apply,
+            pruneStale: !args.noPrune,
+            normalizeDefaultNames: args.normalizeNames,
+        });
 
-        let createdCount = 0;
-        for (const tenant of tenants) {
-            // Determine who the creator/admin should be (use tenant coordinator if available, else rootAdmin)
-            const groupAdminId = tenant.coordinator || rootAdmin._id;
+        console.log('Reconciliation report:', JSON.stringify(report, null, 2));
 
-            const jamaatGroup = await AnnouncementGroup.findOneAndUpdate(
-                { tenantId: tenant._id, type: 'tenant_jamaat' },
-                {
-                    $setOnInsert: {
-                        name: `${tenant.name} Announcements`,
-                        description: `Official announcements for ${tenant.name} Jamaat members.`,
-                        type: 'tenant_jamaat',
-                        tenantId: tenant._id,
-                        isReadOnly: true,
-                        createdBy: groupAdminId,
-                        admins: [groupAdminId],
-                    }
-                },
-                { upsert: true, new: false } // new: false means if it returned null before update, it was inserted. But actually findOneAndUpdate with upsert returns the found doc if not upserted (if new:false).
+        if (args.apply) {
+            const groups = await AnnouncementGroup.find(
+                { type: { $in: ['global_jamiat', 'tenant_jamaat'] } },
+                'name type tenantId tenants members admins allowedSenders isReadOnly'
+            ).lean();
+
+            console.log(
+                'Final announcement groups summary:',
+                JSON.stringify(
+                    groups.map((g) => ({
+                        _id: String(g._id),
+                        name: g.name,
+                        type: g.type,
+                        tenantId: g.tenantId ? String(g.tenantId) : null,
+                        tenantsCount: Array.isArray(g.tenants) ? g.tenants.length : 0,
+                        membersCount: Array.isArray(g.members) ? g.members.length : 0,
+                        adminsCount: Array.isArray(g.admins) ? g.admins.length : 0,
+                        allowedSendersCount: Array.isArray(g.allowedSenders) ? g.allowedSenders.length : 0,
+                        isReadOnly: g.isReadOnly,
+                    })),
+                    null,
+                    2
+                )
             );
-            
-            if (!jamaatGroup) {
-                createdCount++;
+
+            if ((parsed.parsed?.REDIS_URL || parsed.parsed?.REDIS_HOST) && (process.env.REDIS_URL || process.env.REDIS_HOST)) {
+                const cacheService = require('../services/cacheService');
+                const tenants = await Tenant.find({}, '_id').lean();
+                await cacheService.invalidateGlobal();
+                for (const t of tenants) {
+                    await cacheService.invalidateTenant(String(t._id));
+                }
+                console.log(`Invalidated Redis global cache + ${tenants.length} tenant caches.`);
             }
         }
-        console.log(`Successfully created ${createdCount} new Jamaat groups.`);
-        console.log('Seed completed successfully.');
-        process.exit(0);
-    } catch (error) {
-        console.error('Seed failed:', error);
-        process.exit(1);
+    } finally {
+        if (mongoose.connection.readyState !== 0) {
+            await mongoose.connection.close();
+        }
+        try {
+            const { closeRedisClients } = require('../config/redis');
+            await closeRedisClients();
+        } catch {
+            // Ignore if redis was never initialized
+        }
     }
 }
 
-seed();
+run().catch((err) => {
+    console.error('Seed failed:', err);
+    process.exit(1);
+});

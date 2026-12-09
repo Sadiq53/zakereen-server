@@ -171,6 +171,14 @@ async function bootstrap() {
 
         await seedRootAdmin();
 
+        try {
+            const { reconcileAllAnnouncementGroups } = require('./services/announcementSyncService');
+            const syncReport = await reconcileAllAnnouncementGroups();
+            logger.info({ globalGroup: syncReport.globalGroup, tenantGroupsCount: syncReport.tenantGroups.length }, 'Announcement groups reconciled');
+        } catch (syncErr) {
+            logger.warn({ err: syncErr.message }, 'Announcement group reconciliation warning during bootstrap');
+        }
+
         initializeWorker();
         logger.info('BullMQ Worker initialized successfully');
 
