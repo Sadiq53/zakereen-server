@@ -182,10 +182,17 @@ exports.getGroupUserCount = async (tenantId, groupIdOrName) => {
 };
 
 exports.deleteUser = async (id, replacementAdminId, creator) => {
-    const deleteQuery = tenantQuery(creator.role === 'rootadmin' ? null : creator.tenantId, { userid: id });
+    const idFilter = mongoose.Types.ObjectId.isValid(id)
+        ? { $or: [{ userid: String(id) }, { _id: id }] }
+        : { userid: String(id) };
+    const deleteQuery = tenantQuery(creator.role === 'rootadmin' ? null : creator.tenantId, idFilter);
     const preCheck = await userClient.findOne(deleteQuery);
     if (!preCheck) {
         throw new AppError("User not found.", 404);
+    }
+
+    if (String(preCheck._id) === String(creator._id)) {
+        throw new AppError("You cannot delete your own account.", 400);
     }
 
     if (!canManageRole(creator.role, preCheck.role)) {
@@ -214,30 +221,40 @@ exports.deleteUser = async (id, replacementAdminId, creator) => {
 
         let updatedNewAdmin = null;
         if (group) {
-            await groupClient.updateOne(
-                { _id: group._id },
-                { $pull: { members: String(objId) } },
-                opts
-            );
+            const remainingMembers = (group.members || [])
+                .map(String)
+                .filter((memberId) => memberId !== String(objId));
+            const isDeletingGroupAdmin = Boolean(group.admin && String(group.admin) === String(objId));
 
             if (replacementAdminId) {
+                if (String(replacementAdminId) === String(objId)) {
+                    throw new AppError("Replacement admin cannot be the user being deleted.", 400);
+                }
                 const newAdmin = await userClient.findOne({ _id: replacementAdminId, tenantId: uTenantId }).session(session);
-                if (!newAdmin) {
-                    throw new AppError("Replacement admin not found in this Jamaat.", 400);
+                if (!newAdmin || !remainingMembers.includes(String(replacementAdminId))) {
+                    throw new AppError("Replacement admin not found in this group.", 400);
                 }
                 if (newAdmin.role === 'member') {
                     newAdmin.role = 'groupadmin';
-                    newAdmin.groupId = group._id;
-                    newAdmin.belongsto = group.name;
-                    await newAdmin.save(opts);
-                    updatedNewAdmin = newAdmin;
                 }
+                newAdmin.groupId = group._id;
+                newAdmin.belongsto = group.name;
+                await newAdmin.save(opts);
+                updatedNewAdmin = newAdmin;
 
                 await groupClient.updateOne(
                     { _id: group._id },
-                    { $set: { admin: String(replacementAdminId) } },
+                    { $pull: { members: String(objId) }, $set: { admin: String(replacementAdminId) } },
                     opts
                 );
+            } else {
+                if (isDeletingGroupAdmin && remainingMembers.length > 0) {
+                    throw new AppError("Select a replacement admin before deleting this group admin.", 400);
+                }
+                const pullSetUpdate = isDeletingGroupAdmin
+                    ? { $pull: { members: String(objId) }, $set: { admin: '' } }
+                    : { $pull: { members: String(objId) } };
+                await groupClient.updateOne({ _id: group._id }, pullSetUpdate, opts);
             }
         }
 
@@ -269,10 +286,69 @@ exports.deleteUser = async (id, replacementAdminId, creator) => {
 
     invalidateTenantStats(userTenantId);
 
-    const updatedUsers = await userClient.find(tenantQuery(creator.tenantId));
-    const updatedGroups = await groupClient.find(tenantQuery(creator.tenantId));
+    const updatedUsers = await userClient.find(tenantQuery(creator.tenantId)).select('-attendence -fcmTokens -userpass').lean();
+    const updatedGroups = await groupClient.find(tenantQuery(creator.tenantId)).lean();
 
     return { user: updatedUsers, group: updatedGroups };
+};
+
+exports.updateUserStatus = async (caller, idOrUserid, isActive) => {
+    const idFilter = mongoose.Types.ObjectId.isValid(idOrUserid)
+        ? { $or: [{ _id: idOrUserid }, { userid: String(idOrUserid) }] }
+        : { userid: String(idOrUserid) };
+    const query = tenantQuery(caller.role === 'rootadmin' ? null : caller.tenantId, idFilter);
+    const target = await userClient.findOne(query).select('-attendence -fcmTokens -userpass');
+
+    if (!target) {
+        throw new AppError("User not found.", 404);
+    }
+
+    if (String(target._id) === String(caller._id)) {
+        throw new AppError("You cannot disable or enable your own account.", 400);
+    }
+
+    if (target.role === 'rootadmin') {
+        throw new AppError("Root admin accounts cannot be disabled.", 403);
+    }
+
+    if (!canManageRole(caller.role, target.role)) {
+        throw new AppError("You do not have permission to change this user's status.", 403);
+    }
+
+    if (caller.role === 'groupadmin' && !sameGroup(target, caller)) {
+        throw new AppError("You can only change status for members in your own group.", 403);
+    }
+
+    const nextActive = Boolean(isActive);
+    const updatedUser = await withTransaction(async (session) => {
+        const opts = sessionOpts(session);
+        const doc = await userClient.findById(target._id).select('-attendence -fcmTokens -userpass').session(session);
+        if (!doc) {
+            throw new AppError("User not found.", 404);
+        }
+
+        doc.isActive = nextActive;
+        doc.disabledAt = nextActive ? null : new Date();
+        doc.updatedat = new Date();
+        await doc.save(opts);
+
+        await auditService.logAudit(
+            caller,
+            nextActive ? 'USER_ENABLED' : 'USER_DISABLED',
+            'USER',
+            doc._id,
+            { userid: doc.userid, isActive: nextActive },
+            '',
+            '',
+            session
+        );
+
+        return doc;
+    });
+
+    emitUserUpdated(updatedUser);
+    invalidateTenantStats(updatedUser.tenantId);
+    return updatedUser;
 };
 
 exports.loginUser = async (userid, userpass) => {
@@ -298,6 +374,10 @@ exports.loginUser = async (userid, userpass) => {
     const passwordMatch = await validatePassword(userpass, user.userpass);
     if (!passwordMatch) {
         throw new AppError("Username or password is not valid.", 401);
+    }
+
+    if (user.isActive === false) {
+        throw new AppError("Your account has been disabled. Please contact your Jamaat admin.", 403);
     }
 
     // Block login for users belonging to suspended/inactive/deleted tenants

@@ -8,6 +8,7 @@ const {
     loginSchema,
     createUserSchema,
     updateUserSchema,
+    updateUserStatusSchema,
     updateUserTitleSchema,
     addFcmTokenSchema,
     bulkInsertSchema,
@@ -51,6 +52,9 @@ router.post('/bulk-insert', authGroup, resolveTenant, validateRequest({ body: bu
 
 // PATCH /update/:userid — Update a user
 router.patch('/update/:userid', verifyToken, resolveTenant, validateRequest({ body: updateUserSchema }), userController.updateUser);
+
+// PATCH /:userid/status — Disable or enable a user
+router.patch('/:userid/status', authGroup, resolveTenant, validateRequest({ body: updateUserStatusSchema }), userController.updateUserStatus);
 
 // PUT /fcm-token — Add/update a device token for the authenticated user
 router.put('/fcm-token', verifyToken, resolveTenant, validateRequest({ body: addFcmTokenSchema }), userController.addFcmToken);

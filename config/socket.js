@@ -2,6 +2,7 @@ const socketIO = require('socket.io');
 const jwt = require('jsonwebtoken');
 const AnnouncementGroup = require('../models/announcementGroup');
 const Tenant = require('../models/tenant');
+const User = require('../models/users');
 const mongoose = require('mongoose');
 const logger = require('../utils/logger');
 
@@ -52,21 +53,32 @@ const initializeSocket = (server) => {
 
         try {
             const decoded = jwt.verify(token, process.env.JWT_SECRET);
-            if (decoded.role !== 'rootadmin') {
-                if (!decoded.tenantId) {
+            const activeUser = await User.findOne({ userid: String(decoded.userid) })
+                .select('_id userid role tenantId isActive')
+                .lean();
+
+            if (!activeUser) {
+                return next(new Error('Authentication failed: user no longer exists'));
+            }
+            if (activeUser.isActive === false) {
+                return next(new Error('Authentication failed: account is disabled'));
+            }
+
+            if (activeUser.role !== 'rootadmin') {
+                if (!activeUser.tenantId) {
                     return next(new Error('Authentication failed: user has no tenant'));
                 }
-                const tenant = await Tenant.findById(decoded.tenantId).select('status').lean();
+                const tenant = await Tenant.findById(activeUser.tenantId).select('status').lean();
                 if (!tenant || tenant.status !== 'active') {
                     return next(new Error('Authentication failed: organization is suspended or inactive'));
                 }
             }
 
             socket.user = {
-                _id: decoded._id || decoded.sub,
-                userid: decoded.userid,
-                role: decoded.role,
-                tenantId: decoded.tenantId || null,
+                _id: activeUser._id.toString(),
+                userid: activeUser.userid,
+                role: activeUser.role,
+                tenantId: activeUser.tenantId ? activeUser.tenantId.toString() : null,
             };
             next();
         } catch (err) {

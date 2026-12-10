@@ -23,6 +23,7 @@ async function processAnnouncementNotification(job) {
         const senderObjectId = new mongoose.Types.ObjectId(senderId);
         const query = {
             _id: { $ne: senderObjectId },
+            isActive: { $ne: false },
             fcmTokens: { $exists: true, $ne: [] },
         };
 

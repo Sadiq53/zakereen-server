@@ -35,6 +35,8 @@ profileImage: {
 },
 fcmTokens: { type: [String], default: [], select: false },
 mustChangePassword: { type: Boolean, default: false },
+isActive: { type: Boolean, default: true },
+disabledAt: { type: Date, default: null },
 
 });
 
@@ -53,6 +55,7 @@ userSchema.index({ userid: 1 }, { unique: true });
 userSchema.index({ tenantId: 1, belongsto: 1, role: 1 });
 userSchema.index({ tenantId: 1, groupId: 1, role: 1 });
 userSchema.index({ tenantId: 1, role: 1 });
+userSchema.index({ tenantId: 1, isActive: 1 });
 const cacheBuster = require('../utils/cacheBuster');
 userSchema.plugin(cacheBuster);
 

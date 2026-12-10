@@ -78,6 +78,12 @@ const createAuthMiddleware = ({ minRole = null, errorField = 'message', missingM
         return res.status(401).json({ [errorField]: 'User not found.' });
       }
 
+      if (user.isActive === false) {
+        return res.status(403).json({
+          [errorField]: 'Your account has been disabled. Please contact your Jamaat admin.',
+        });
+      }
+
       if (minRole && !isAtLeast(user.role, minRole)) {
         return res.status(403).json({ [errorField]: 'Access denied. Admin privileges required.' });
       }

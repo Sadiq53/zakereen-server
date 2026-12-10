@@ -315,3 +315,79 @@ test('transfer-jamaat: non-rootadmin rejected 403', async () => {
     }, { token: w.tokens.admin });
     assert.equal(res.status, 403);
 });
+
+// ── Delete edge cases & Disable / Enable Status ─────────────────────────────
+
+test('delete groupadmin: blocks without successor when members remain; clears admin slot when solo', async () => {
+    // Party Alpha has other members -> omitting replacement admin returns 400
+    const blocked = await api.del('/api/v1/users/remove/90000010', { token: w.tokens.admin });
+    assert.equal(blocked.status, 400);
+
+    // Party Gamma only has gammaAdmin (0 other members) -> deleting clears admin without requiring successor
+    const solo = await api.del(`/api/v1/users/remove/${w.users.gammaAdmin._id}`, { token: w.tokens.rootadmin });
+    assert.equal(solo.status, 200);
+    assert.equal(await User.findById(w.users.gammaAdmin._id), null);
+    const gamma = await Group.findById(w.groups.gamma._id);
+    assert.equal(gamma.admin, '');
+    assert.equal(gamma.members.length, 0);
+});
+
+test('disable & re-enable user: blocks login + existing JWT when disabled, enforces RBAC, restores access on enable', async () => {
+    // 1. Admin disables alphaMember1
+    const disableRes = await api.patch(`/api/v1/users/${w.users.alphaMember1.userid}/status`, {
+        isActive: false,
+    }, { token: w.tokens.admin });
+    assert.equal(disableRes.status, 200);
+    assert.equal(disableRes.body.user.isActive, false);
+    assert.ok(disableRes.body.user.disabledAt);
+
+    // 2. Disabled user cannot log in (with right password -> 403, wrong password still -> 401)
+    const loginBlocked = await api.post('/api/v1/users/authentication/login', {
+        userid: '90000011',
+        userpass: PASS,
+    });
+    assert.equal(loginBlocked.status, 403);
+
+    const wrongPassBlocked = await api.post('/api/v1/users/authentication/login', {
+        userid: '90000011',
+        userpass: 'wrong-pass',
+    });
+    assert.equal(wrongPassBlocked.status, 401);
+
+    // 3. Disabled user's existing JWT is rejected
+    const meBlocked = await api.get('/api/v1/users/me', { token: w.tokens.alphaMember1 });
+    assert.equal(meBlocked.status, 403);
+
+    // 4. RBAC checks: self blocked (400), cross-group groupadmin blocked (403), equal/higher role blocked (403)
+    const selfRes = await api.patch(`/api/v1/users/${w.users.admin._id}/status`, {
+        isActive: false,
+    }, { token: w.tokens.admin });
+    assert.equal(selfRes.status, 400);
+
+    const crossGroup = await api.patch(`/api/v1/users/${w.users.betaMember1._id}/status`, {
+        isActive: false,
+    }, { token: w.tokens.alphaAdmin });
+    assert.equal(crossGroup.status, 403);
+
+    const higherRole = await api.patch(`/api/v1/users/${w.users.superadmin._id}/status`, {
+        isActive: false,
+    }, { token: w.tokens.admin });
+    assert.equal(higherRole.status, 403);
+
+    // 5. Re-enabling restores login & API access
+    const enableRes = await api.patch(`/api/v1/users/${w.users.alphaMember1.userid}/status`, {
+        isActive: true,
+    }, { token: w.tokens.admin });
+    assert.equal(enableRes.status, 200);
+    assert.equal(enableRes.body.user.isActive, true);
+    assert.equal(enableRes.body.user.disabledAt, null);
+
+    const loginRestored = await api.post('/api/v1/users/authentication/login', {
+        userid: '90000011',
+        userpass: PASS,
+    });
+    assert.equal(loginRestored.status, 200);
+
+    const meRestored = await api.get('/api/v1/users/me', { token: loginRestored.body.token });
+    assert.equal(meRestored.status, 200);
+});

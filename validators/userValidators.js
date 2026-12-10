@@ -31,6 +31,10 @@ exports.updateUserSchema = z.object({
     newPassword: z.string().min(4, 'Password must be at least 4 characters').optional(),
 });
 
+exports.updateUserStatusSchema = z.object({
+    isActive: z.boolean({ required_error: 'isActive (boolean) is required.' }),
+});
+
 exports.updateUserTitleSchema = z.object({
     title: z.string().min(1, 'Title is required'),
 });

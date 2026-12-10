@@ -28,6 +28,7 @@ function buildDataPayload(entityType, entityId, action, additionalMetadata = {})
 async function getTenantTokens(tenantId, excludeUserId = null) {
     const query = {
         tenantId,
+        isActive: { $ne: false },
         fcmTokens: { $exists: true, $ne: [] }
     };
 

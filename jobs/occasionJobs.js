@@ -76,7 +76,7 @@ async function attendanceReminder(occasionId) {
         const attendedUserIds = new Set(attendedRecords.map((r) => r.user.toString()));
 
         const cursor = userClient.find(
-            { tenantId: occasion.tenantId, fcmTokens: { $exists: true, $ne: [] } },
+            { tenantId: occasion.tenantId, isActive: { $ne: false }, fcmTokens: { $exists: true, $ne: [] } },
             { _id: 1, fcmTokens: 1 }
         ).lean().cursor({ batchSize: 500 });
 

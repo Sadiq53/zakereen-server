@@ -90,6 +90,17 @@ exports.updateUser = asyncHandler(async (req, res) => {
     res.status(200).json({ message: "User updated successfully.", user: updatedUser });
 });
 
+// PATCH /:userid/status
+exports.updateUserStatus = asyncHandler(async (req, res) => {
+    const { userid } = req.params;
+    const { isActive } = req.body;
+    const updatedUser = await userService.updateUserStatus(req.user, userid, isActive);
+    res.status(200).json({
+        message: isActive ? "User enabled successfully." : "User disabled successfully.",
+        user: updatedUser,
+    });
+});
+
 // PUT /fcm-token
 exports.addFcmToken = asyncHandler(async (req, res) => {
     const { token } = req.body;

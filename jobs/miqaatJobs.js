@@ -30,6 +30,7 @@ async function checkMiqaatReminders() {
         // Get all admin users across all tenants
         const admins = await userClient.find({
             role: { $in: ['rootadmin', 'superadmin', 'admin'] },
+            isActive: { $ne: false },
             fcmTokens: { $exists: true, $ne: [] }
         }, { fcmTokens: 1 }).lean();
 
